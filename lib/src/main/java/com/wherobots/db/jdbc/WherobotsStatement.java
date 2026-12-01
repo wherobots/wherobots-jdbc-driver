@@ -3,6 +3,8 @@ package com.wherobots.db.jdbc;
 import com.wherobots.db.jdbc.internal.ExecutionResult;
 import com.wherobots.db.jdbc.models.Store;
 import com.wherobots.db.jdbc.models.StoreResult;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.sql.Connection;
@@ -18,6 +20,8 @@ import java.util.concurrent.TimeUnit;
 
 public class WherobotsStatement implements Statement {
 
+    private static final Logger logger = LoggerFactory.getLogger(WherobotsStatement.class);
+
     public static final int DEFAULT_QUERY_TIMEOUT_SECONDS = 300;
 
     private final BlockingQueue<ExecutionResult> queue;
@@ -31,7 +35,7 @@ public class WherobotsStatement implements Statement {
     private int updateCount = -1;
 
     private boolean closeOnCompletion = false;
-    private boolean closed = false;
+    private volatile boolean closed = false;
 
     // Store configuration and result
     private Store store;
@@ -42,8 +46,39 @@ public class WherobotsStatement implements Statement {
         this.queue = new ArrayBlockingQueue<>(1);
     }
 
-    void onExecutionResult(ExecutionResult result) throws InterruptedException {
-        this.queue.put(result);
+    /**
+     * Hands the final result to {@link #execute}. Never blocks the connection's event loop: a result that cannot be
+     * read, because the statement is closed or already holds one, is discarded.
+     */
+    void onExecutionResult(ExecutionResult result) {
+        if (this.closed || !this.queue.offer(result)) {
+            discard(result);
+        } else if (this.closed) {
+            // close() may have drained the queue between the check and the offer.
+            discardUnread();
+        }
+    }
+
+    void onConnectionClosed(SQLException error) {
+        // If a result is already queued, the caller gets that one instead.
+        this.queue.offer(new ExecutionResult(null, error, null));
+    }
+
+    private void discardUnread() {
+        ExecutionResult unread = this.queue.poll();
+        if (unread != null) {
+            discard(unread);
+        }
+    }
+
+    private static void discard(ExecutionResult result) {
+        if (result.result() != null) {
+            try {
+                result.result().close();
+            } catch (IOException | RuntimeException e) {
+                logger.warn("Failed to release unread query result", e);
+            }
+        }
     }
 
     // ==================== Store Configuration (Wherobots extension) ====================
@@ -108,10 +143,15 @@ public class WherobotsStatement implements Statement {
 
     @Override
     public void close() throws SQLException {
+        this.closed = true;
+        if (this.executionId != null) {
+            this.connection.release(this.executionId);
+        }
+        // A result that arrived after execute() gave up is never read; release its decoder.
+        discardUnread();
         if (this.results != null) {
             this.results.close();
         }
-        this.closed = true;
     }
 
     @Override
