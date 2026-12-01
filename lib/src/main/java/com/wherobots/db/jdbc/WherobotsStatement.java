@@ -26,6 +26,8 @@ public class WherobotsStatement implements Statement {
 
     private final BlockingQueue<ExecutionResult> queue;
     private final WherobotsJdbcConnection connection;
+    // Makes execute()'s publication of a result set atomic with close()'s check of closed.
+    private final Object lock = new Object();
 
     private int timeoutSeconds = DEFAULT_QUERY_TIMEOUT_SECONDS;
     private int maxRows = 0;
@@ -53,9 +55,9 @@ public class WherobotsStatement implements Statement {
     void onExecutionResult(ExecutionResult result) {
         if (this.closed || !this.queue.offer(result)) {
             discard(result);
-        } else if (this.closed) {
-            // close() may have drained the queue between the check and the offer.
-            discardUnread();
+        } else if (this.closed && this.queue.remove(result)) {
+            // close() ran between the check and the offer, so nothing will read this result.
+            discard(result);
         }
     }
 
@@ -143,14 +145,25 @@ public class WherobotsStatement implements Statement {
 
     @Override
     public void close() throws SQLException {
-        this.closed = true;
+        ResultSet results;
+        synchronized (this.lock) {
+            if (this.closed) {
+                return;
+            }
+            this.closed = true;
+            results = this.results;
+        }
         if (this.executionId != null) {
             this.connection.release(this.executionId);
         }
-        // A result that arrived after execute() gave up is never read; release its decoder.
-        discardUnread();
-        if (this.results != null) {
-            this.results.close();
+        // Release any result nobody will read, and wake an execute() still waiting so it fails now instead of
+        // waiting out its timeout. A result may land between the drain and the offer, hence the retry.
+        ExecutionResult closedSignal = new ExecutionResult(null, new SQLException("Statement closed"), null);
+        do {
+            discardUnread();
+        } while (!this.queue.offer(closedSignal));
+        if (results != null) {
+            results.close();
         }
     }
 
@@ -222,11 +235,19 @@ public class WherobotsStatement implements Statement {
 
     @Override
     public boolean execute(String sql) throws SQLException {
+        if (this.closed) {
+            throw new SQLException("Statement closed");
+        }
         if (this.executionId != null) {
             throw new IllegalStateException("This statement has already been executed");
         }
 
         this.executionId = this.connection.execute(sql, this, this.store);
+        if (this.closed) {
+            // close() ran before the execution id was known, so it could not release the query.
+            this.connection.release(this.executionId);
+            throw new SQLException("Statement closed");
+        }
 
         try {
             ExecutionResult result = this.queue.poll(this.timeoutSeconds, TimeUnit.SECONDS);
@@ -246,8 +267,14 @@ public class WherobotsStatement implements Statement {
                 return false;
             }
 
-            // TODO: differentiate between queries and insert/update/delete results
-            this.results = new WherobotsResultSet(this, result.result());
+            synchronized (this.lock) {
+                if (this.closed) {
+                    discard(result);
+                    throw new SQLException("Statement closed");
+                }
+                // TODO: differentiate between queries and insert/update/delete results
+                this.results = new WherobotsResultSet(this, result.result());
+            }
             return true;
         } catch (InterruptedException e) {
             // Pass through

@@ -231,6 +231,80 @@ class WherobotsConnectionQueriesTest {
         assertTrue(queriesOf(closingConnection).isEmpty());
     }
 
+    @Test
+    void closingStatementWakesPendingExecute() throws Exception {
+        CountDownLatch sent = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            sent.countDown();
+            return null;
+        }).when(session).send(anyString());
+        WherobotsStatement statement = new WherobotsStatement(connection);
+        CompletableFuture<Boolean> execution = CompletableFuture.supplyAsync(() -> {
+            try {
+                return statement.execute("SELECT 1");
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        assertTrue(sent.await(5, TimeUnit.SECONDS));
+
+        statement.close();
+
+        ExecutionException failure = assertThrows(ExecutionException.class, () -> execution.get(5, TimeUnit.SECONDS));
+        SQLException error = assertInstanceOf(SQLException.class, failure.getCause().getCause());
+        assertTrue(error.getMessage().contains("Statement closed"), error.getMessage());
+        assertTrue(queries.isEmpty());
+    }
+
+    @Test
+    void closingStatementDuringSendReleasesQuery() {
+        WherobotsStatement statement = new WherobotsStatement(connection);
+        onRequest(request -> {
+            try {
+                statement.close();
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        });
+
+        SQLException error = assertThrows(SQLException.class, () -> statement.execute("SELECT 1"));
+
+        assertTrue(error.getMessage().contains("Statement closed"), error.getMessage());
+        assertTrue(queries.isEmpty());
+    }
+
+    @Test
+    void resultQueuedBeforeCloseIsReleased() throws Exception {
+        WherobotsStatement statement = new WherobotsStatement(connection);
+        ArrowStreamReader reader = mock(ArrowStreamReader.class);
+        onRequest(request -> {
+            String id = (String) request.get("execution_id");
+            ExecutionResult result = new ExecutionResult(reader, null, null);
+            queries.remove(id);
+            statement.onExecutionResult(result);
+            try {
+                statement.close();
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        });
+
+        SQLException error = assertThrows(SQLException.class, () -> statement.execute("SELECT 1"));
+
+        assertTrue(error.getMessage().contains("Statement closed"), error.getMessage());
+        verify(reader).close();
+    }
+
+    @Test
+    void executingClosedStatementFails() throws Exception {
+        WherobotsStatement statement = new WherobotsStatement(connection);
+        statement.close();
+
+        assertThrows(SQLException.class, () -> statement.execute("SELECT 1"));
+        verify(session, never()).send(anyString());
+        assertTrue(queries.isEmpty());
+    }
+
     private static SQLException executeUntilFailure(WherobotsJdbcConnection connection) {
         WherobotsStatement statement = new WherobotsStatement(connection);
         statement.setQueryTimeout(10);
