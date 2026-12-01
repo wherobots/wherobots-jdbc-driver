@@ -44,6 +44,9 @@ class WherobotsConnectionHandleTest {
         lenient().when(mockSession.iterator()).thenReturn(java.util.Collections.emptyIterator());
 
         connection = new WherobotsJdbcConnection(mockSession, new Properties());
+        // The mocked session reports closed, so the event loop exits and fails any pending query; let it finish
+        // before tests register queries of their own.
+        WherobotsConnectionQueriesTest.awaitEventLoop(connection);
 
         // Access the private queries map via reflection
         Field queriesField = WherobotsJdbcConnection.class.getDeclaredField("queries");

@@ -2,6 +2,7 @@ package com.wherobots.db.jdbc;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.wherobots.db.jdbc.internal.ExecutionResult;
+import com.wherobots.db.jdbc.internal.Frame;
 import com.wherobots.db.jdbc.internal.Query;
 import com.wherobots.db.jdbc.models.Event;
 import com.wherobots.db.jdbc.models.QueryState;
@@ -15,21 +16,26 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.sql.SQLException;
 import java.sql.SQLTimeoutException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -42,6 +48,7 @@ import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class WherobotsConnectionQueriesTest {
@@ -60,6 +67,7 @@ class WherobotsConnectionQueriesTest {
         lenient().when(session.iterator()).thenReturn(Collections.emptyIterator());
 
         connection = new WherobotsJdbcConnection(session, new Properties());
+        awaitEventLoop(connection);
 
         Field field = WherobotsJdbcConnection.class.getDeclaredField("queries");
         field.setAccessible(true);
@@ -182,6 +190,74 @@ class WherobotsConnectionQueriesTest {
 
         assertTrue(queries.isEmpty());
         verify(session, never()).send(contains("retrieve_results"));
+    }
+
+    @Test
+    void closedSessionFailsPendingQueryWithQueuedCloseReason() throws Exception {
+        WherobotsSession closing = mock(WherobotsSession.class);
+        CountDownLatch sent = new CountDownLatch(1);
+        when(closing.isClosed()).thenAnswer(invocation -> sent.await(5, TimeUnit.SECONDS));
+        doAnswer(invocation -> {
+            sent.countDown();
+            return null;
+        }).when(closing).send(anyString());
+        Frame closeFrame = new Frame(null, null, new IOException("WebSocket connection closed (1009: too big)"));
+        when(closing.iterator()).thenReturn(new ArrayList<>(List.of(closeFrame)).iterator());
+        WherobotsJdbcConnection closingConnection = new WherobotsJdbcConnection(closing, new Properties());
+
+        SQLException error = executeUntilFailure(closingConnection);
+
+        assertTrue(error.getMessage().contains("1009"), error.getMessage());
+        awaitEventLoop(closingConnection);
+        assertTrue(queriesOf(closingConnection).isEmpty());
+    }
+
+    @Test
+    void closedSessionFailsPendingQueryWithNothingQueued() throws Exception {
+        WherobotsSession closing = mock(WherobotsSession.class);
+        CountDownLatch sent = new CountDownLatch(1);
+        when(closing.isClosed()).thenAnswer(invocation -> sent.await(5, TimeUnit.SECONDS));
+        doAnswer(invocation -> {
+            sent.countDown();
+            return null;
+        }).when(closing).send(anyString());
+        when(closing.iterator()).thenReturn(Collections.emptyIterator());
+        WherobotsJdbcConnection closingConnection = new WherobotsJdbcConnection(closing, new Properties());
+
+        SQLException error = executeUntilFailure(closingConnection);
+
+        assertTrue(error.getMessage().contains("Connection closed"), error.getMessage());
+        awaitEventLoop(closingConnection);
+        assertTrue(queriesOf(closingConnection).isEmpty());
+    }
+
+    private static SQLException executeUntilFailure(WherobotsJdbcConnection connection) {
+        WherobotsStatement statement = new WherobotsStatement(connection);
+        statement.setQueryTimeout(10);
+        CompletableFuture<Boolean> execution = CompletableFuture.supplyAsync(() -> {
+            try {
+                return statement.execute("SELECT 1");
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        ExecutionException failure = assertThrows(ExecutionException.class, () -> execution.get(5, TimeUnit.SECONDS));
+        return assertInstanceOf(SQLException.class, failure.getCause().getCause());
+    }
+
+    static void awaitEventLoop(WherobotsJdbcConnection connection) throws Exception {
+        Field field = WherobotsJdbcConnection.class.getDeclaredField("eventLoop");
+        field.setAccessible(true);
+        Thread eventLoop = (Thread) field.get(connection);
+        eventLoop.join(TimeUnit.SECONDS.toMillis(5));
+        assertFalse(eventLoop.isAlive(), "event loop did not exit");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Query> queriesOf(WherobotsJdbcConnection connection) throws Exception {
+        Field field = WherobotsJdbcConnection.class.getDeclaredField("queries");
+        field.setAccessible(true);
+        return (Map<String, Query>) field.get(connection);
     }
 
     private void onRequest(Consumer<Map<String, Object>> responder) {

@@ -52,6 +52,7 @@ public class WherobotsJdbcConnection implements Connection {
     private final ConcurrentMap<String, Query> queries;
     private final Properties info;
     private final long maxResultMemoryBytes;
+    private final Thread eventLoop;
 
     public WherobotsJdbcConnection(WherobotsSession session, Properties info) {
         this(session, info, ArrowUtil.defaultResultMemoryBytes());
@@ -67,27 +68,48 @@ public class WherobotsJdbcConnection implements Connection {
         this.info = info;
         this.maxResultMemoryBytes = maxResultMemoryBytes;
 
-        Thread thread = new Thread(this::loop);
-        thread.setDaemon(true);
-        thread.setName("wherobots-connection");
-        thread.start();
+        this.eventLoop = new Thread(this::loop);
+        this.eventLoop.setDaemon(true);
+        this.eventLoop.setName("wherobots-connection");
+        this.eventLoop.start();
     }
 
     private void loop() {
         while (!this.isClosed()) {
-            Iterator<Frame> iterator = this.session.iterator();
-            while (iterator.hasNext()) {
-                Frame frame = iterator.next();
-                try {
-                    this.handle(frame.get());
-                } catch (Exception e) {
-                    logger.error(e.getMessage(), e);
-                    this.close(e);
-                    return;
-                }
-                iterator.remove();
+            if (!this.handleQueued()) {
+                return;
             }
         }
+        // The session reports closed only after its close frame is queued (the client sets its closed state after
+        // onClose returns), so drain that frame to fail pending queries with the close reason. Anything still
+        // pending after that can never complete.
+        if (this.handleQueued()) {
+            this.close(null);
+        }
+    }
+
+    /**
+     * Handles every queued frame. Returns false, after closing the connection, if one of them fails.
+     */
+    private boolean handleQueued() {
+        Iterator<Frame> iterator = this.session.iterator();
+        while (iterator.hasNext()) {
+            Frame frame = iterator.next();
+            try {
+                this.handle(frame.get());
+            } catch (Exception e) {
+                if (frame.error() != null) {
+                    // A connection-level error or close; the message carries the reason.
+                    logger.warn(e.getMessage());
+                } else {
+                    logger.error(e.getMessage(), e);
+                }
+                this.close(e);
+                return false;
+            }
+            iterator.remove();
+        }
+        return true;
     }
 
     private void handle(Event event) throws Exception {
