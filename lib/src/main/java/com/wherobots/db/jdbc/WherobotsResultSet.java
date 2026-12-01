@@ -1,5 +1,6 @@
 package com.wherobots.db.jdbc;
 
+import org.apache.arrow.memory.OutOfMemoryException;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
@@ -59,12 +60,21 @@ public class WherobotsResultSet implements ResultSet {
     public WherobotsResultSet(Statement statement, ArrowStreamReader reader) throws IOException {
         this.statement = statement;
         this.reader = reader;
-        this.root = reader.getVectorSchemaRoot();
+        try {
+            this.root = reader.getVectorSchemaRoot();
+        } catch (IOException | RuntimeException e) {
+            try {
+                reader.close();
+            } catch (IOException | RuntimeException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e instanceof IOException io ? io : new IOException(e.getMessage(), e);
+        }
         this.metadata = new WherobotsResultSetMetaData(root.getSchema());
     }
 
     @Override
-    public boolean next() {
+    public boolean next() throws SQLException {
         this.currentRow++;
         this.currentVectorRow++;
 
@@ -76,6 +86,8 @@ public class WherobotsResultSet implements ResultSet {
                 }
             } catch (IOException e) {
                 logger.error("Failed to load next batch", e);
+            } catch (OutOfMemoryException e) {
+                throw new SQLException(e.getMessage(), e);
             }
         }
 

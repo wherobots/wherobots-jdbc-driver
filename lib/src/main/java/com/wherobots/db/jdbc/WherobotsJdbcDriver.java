@@ -3,6 +3,7 @@ package com.wherobots.db.jdbc;
 import com.wherobots.db.Region;
 import com.wherobots.db.Runtime;
 import com.wherobots.db.SessionType;
+import com.wherobots.db.jdbc.serde.ArrowUtil;
 import com.wherobots.db.jdbc.session.WherobotsSession;
 import com.wherobots.db.jdbc.session.WherobotsSessionSupplier;
 import org.apache.commons.lang3.StringUtils;
@@ -63,6 +64,15 @@ public class WherobotsJdbcDriver implements Driver {
      * if inline query results legitimately exceed it.
      */
     public static final String MAX_MESSAGE_SIZE_PROP = "maxMessageSizeBytes";
+
+    /**
+     * Memory limit, in bytes, for decoding a single result set. A result
+     * whose Arrow data needs or declares more fails with an
+     * {@link java.sql.SQLException} instead of exhausting client memory.
+     * Defaults to {@link ArrowUtil#defaultResultMemoryBytes()}: the smaller of
+     * 1 GiB and a quarter of the maximum heap.
+     */
+    public static final String MAX_RESULT_MEMORY_PROP = "maxResultMemoryBytes";
 
     /**
      * An optional upstream {@code X-Wherobots-Client} chain to attribute this
@@ -166,6 +176,8 @@ public class WherobotsJdbcDriver implements Driver {
 
         int maxMessageSizeBytes = (int) parseByteLimit(info, MAX_MESSAGE_SIZE_PROP,
                 WherobotsSession.DEFAULT_MAX_MESSAGE_SIZE_BYTES, Integer.MAX_VALUE);
+        long maxResultMemoryBytes = parseByteLimit(info, MAX_RESULT_MEMORY_PROP,
+                ArrowUtil.defaultResultMemoryBytes(), Long.MAX_VALUE);
 
         Map<String, String> headers = new HashMap<>(getAuthHeaders(info));
         headers.putAll(getUserAgentHeader());
@@ -194,7 +206,7 @@ public class WherobotsJdbcDriver implements Driver {
             );
         }
 
-        return new WherobotsJdbcConnection(session, info);
+        return new WherobotsJdbcConnection(session, info, maxResultMemoryBytes);
     }
 
     /**

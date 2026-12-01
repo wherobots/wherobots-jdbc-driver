@@ -51,11 +51,21 @@ public class WherobotsJdbcConnection implements Connection {
     private final WherobotsSession session;
     private final ConcurrentMap<String, Query> queries;
     private final Properties info;
+    private final long maxResultMemoryBytes;
 
     public WherobotsJdbcConnection(WherobotsSession session, Properties info) {
+        this(session, info, ArrowUtil.defaultResultMemoryBytes());
+    }
+
+    /**
+     * @param maxResultMemoryBytes memory limit for decoding each result set; see
+     *                             {@link WherobotsJdbcDriver#MAX_RESULT_MEMORY_PROP}.
+     */
+    public WherobotsJdbcConnection(WherobotsSession session, Properties info, long maxResultMemoryBytes) {
         this.session = session;
         this.queries = new ConcurrentHashMap<>();
         this.info = info;
+        this.maxResultMemoryBytes = maxResultMemoryBytes;
 
         Thread thread = new Thread(this::loop);
         thread.setDaemon(true);
@@ -130,7 +140,8 @@ public class WherobotsJdbcConnection implements Connection {
                 logger.info(
                         "Received {} bytes of {}-compressed {} results from {}.",
                         results.resultBytes.length, results.compression, results.format, event.executionId);
-                ArrowStreamReader reader = ArrowUtil.readFrom(results.resultBytes, results.compression);
+                ArrowStreamReader reader = ArrowUtil.readFrom(
+                        results.resultBytes, results.compression, this.maxResultMemoryBytes);
                 query.statement().onExecutionResult(new ExecutionResult(reader, null, null));
             } else {
                 // Server returned no result data — unblock the statement.
