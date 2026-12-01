@@ -95,6 +95,7 @@ Configure the driver using properties passed to `DriverManager.getConnection()`:
 | `format` | `DataFormat` | `arrow` | Result format: `arrow` or `json` |
 | `compression` | `DataCompression` | `zstd` | Compression: `none`, `lz4`, or `zstd` |
 | `geometry` | `GeometryRepresentation` | _(none)_ | Geometry output: `wkt`, `wkb`, `ewkt`, `ewkb`, or `geojson` |
+| `maxMessageSizeBytes` | `int` | `104857600` (100 MiB) | Largest inbound WebSocket message accepted; a larger one closes the connection with a protocol error |
 
 <details>
 <summary><h3>Runtimes</h3></summary>

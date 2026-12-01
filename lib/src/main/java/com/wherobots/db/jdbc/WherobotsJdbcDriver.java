@@ -56,6 +56,15 @@ public class WherobotsJdbcDriver implements Driver {
     public static final String WS_URI_PROP = "wsUri";
 
     /**
+     * Largest inbound WebSocket frame or reassembled message, in bytes, the
+     * connection accepts. A larger message closes the connection with a
+     * protocol error instead of being buffered in memory. Defaults to
+     * {@link WherobotsSession#DEFAULT_MAX_MESSAGE_SIZE_BYTES}; raise it only
+     * if inline query results legitimately exceed it.
+     */
+    public static final String MAX_MESSAGE_SIZE_PROP = "maxMessageSizeBytes";
+
+    /**
      * An optional upstream {@code X-Wherobots-Client} chain to attribute this
      * connection to. Set it only when the driver is embedded in another
      * Wherobots client that already received or produced a chain; the driver
@@ -155,6 +164,9 @@ public class WherobotsJdbcDriver implements Driver {
             shutdownAfterInactiveSeconds = Integer.parseInt(shutdownStr);
         }
 
+        int maxMessageSizeBytes = (int) parseByteLimit(info, MAX_MESSAGE_SIZE_PROP,
+                WherobotsSession.DEFAULT_MAX_MESSAGE_SIZE_BYTES, Integer.MAX_VALUE);
+
         Map<String, String> headers = new HashMap<>(getAuthHeaders(info));
         headers.putAll(getUserAgentHeader());
         headers.putAll(getClientChainHeader(info));
@@ -164,7 +176,7 @@ public class WherobotsJdbcDriver implements Driver {
         if (StringUtils.isNotBlank(wsUriString)) {
             try {
                 URI wsUri = new URI(wsUriString);
-                session = WherobotsSessionSupplier.create(wsUri, headers);
+                session = WherobotsSessionSupplier.create(wsUri, headers, maxMessageSizeBytes);
             } catch (URISyntaxException e) {
                 throw new SQLException("Invalid WebSocket URI: " + wsUriString, e);
             }
@@ -177,11 +189,33 @@ public class WherobotsJdbcDriver implements Driver {
                     sessionType,
                     forceNew,
                     shutdownAfterInactiveSeconds,
-                    headers
+                    headers,
+                    maxMessageSizeBytes
             );
         }
 
         return new WherobotsJdbcConnection(session, info);
+    }
+
+    /**
+     * Reads an optional positive byte-count property, falling back to
+     * {@code defaultValue} when it is absent or blank.
+     */
+    static long parseByteLimit(Properties info, String name, long defaultValue, long max) throws SQLException {
+        String value = StringUtils.trimToNull(info.getProperty(name));
+        if (value == null) {
+            return defaultValue;
+        }
+        long parsed;
+        try {
+            parsed = Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            throw new SQLException(String.format("Invalid %s: %s", name, value), e);
+        }
+        if (parsed <= 0 || parsed > max) {
+            throw new SQLException(String.format("Invalid %s: %s (must be between 1 and %d)", name, value, max));
+        }
+        return parsed;
     }
 
     private Map<String, String> getAuthHeaders(Properties info) {
