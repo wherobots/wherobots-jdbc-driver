@@ -2,8 +2,14 @@ package com.wherobots.db.jdbc.session;
 
 import com.wherobots.db.jdbc.internal.Frame;
 import org.java_websocket.WebSocket;
+import org.java_websocket.drafts.Draft;
+import org.java_websocket.drafts.Draft_6455;
 import org.java_websocket.enums.Opcode;
+import org.java_websocket.exceptions.InvalidDataException;
+import org.java_websocket.exceptions.LimitExceededException;
 import org.java_websocket.framing.CloseFrame;
+import org.java_websocket.framing.Framedata;
+import org.java_websocket.framing.FramedataImpl1;
 import org.java_websocket.handshake.ClientHandshake;
 import org.java_websocket.server.WebSocketServer;
 import org.junit.jupiter.api.AfterEach;
@@ -11,10 +17,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -81,6 +90,51 @@ class WherobotsSessionTest {
         session = connect();
 
         assertClosedTooBig();
+        assertEquals(0, bufferedBytes(session.getConnection().getDraft()));
+    }
+
+    @Test
+    void releasesBufferedFragmentsWhenMessageIsRejected() throws Exception {
+        WherobotsSession.BoundedDraft draft = new WherobotsSession.BoundedDraft(LIMIT);
+        int fragment = LIMIT / 4;
+        draft.processFrame(null, fragment(Opcode.BINARY, fragment, false));
+        for (int i = 0; i < 3; i++) {
+            draft.processFrame(null, fragment(Opcode.CONTINUOUS, fragment, false));
+        }
+        assertEquals(LIMIT, bufferedBytes(draft));
+
+        assertThrows(LimitExceededException.class,
+                () -> draft.processFrame(null, fragment(Opcode.CONTINUOUS, fragment, false)));
+
+        assertEquals(0, bufferedBytes(draft));
+    }
+
+    @Test
+    void releasesBufferedFragmentsOnReset() throws Exception {
+        WherobotsSession.BoundedDraft draft = new WherobotsSession.BoundedDraft(LIMIT);
+        draft.processFrame(null, fragment(Opcode.BINARY, LIMIT / 2, false));
+
+        draft.reset();
+
+        assertEquals(0, bufferedBytes(draft));
+        InvalidDataException error = assertThrows(InvalidDataException.class,
+                () -> draft.processFrame(null, fragment(Opcode.CONTINUOUS, 1, true)));
+        assertEquals(CloseFrame.PROTOCOL_ERROR, error.getCloseCode());
+    }
+
+    @Test
+    void reassemblesFragmentedTextMessage() throws Exception {
+        String text = "{\"kind\": \"état\"}";
+        byte[] payload = text.getBytes(StandardCharsets.UTF_8);
+        int split = text.indexOf('é') + 1;
+        server.onRequest = conn -> {
+            conn.sendFragmentedFrame(Opcode.TEXT, ByteBuffer.wrap(payload, 0, split), false);
+            conn.sendFragmentedFrame(Opcode.TEXT, ByteBuffer.wrap(payload, split, payload.length - split), true);
+        };
+        session = connect();
+
+        assertEquals(text, nextFrame().s());
+        assertTrue(session.isOpen());
     }
 
     @Test
@@ -113,6 +167,27 @@ class WherobotsSessionTest {
         assertEquals(LIMIT, nextFrame().bytes().remaining());
         assertEquals(LIMIT, nextFrame().bytes().remaining());
         assertTrue(session.isOpen());
+    }
+
+    private static Framedata fragment(Opcode opcode, int size, boolean fin) {
+        FramedataImpl1 frame = FramedataImpl1.get(opcode);
+        frame.setFin(fin);
+        frame.setPayload(ByteBuffer.allocate(size));
+        return frame;
+    }
+
+    /**
+     * Bytes held for an incomplete message, including any held by Draft_6455's own reassembly buffer.
+     */
+    @SuppressWarnings("unchecked")
+    private static long bufferedBytes(Draft draft) throws ReflectiveOperationException {
+        Field field = Draft_6455.class.getDeclaredField("byteBufferList");
+        field.setAccessible(true);
+        long held = 0;
+        for (ByteBuffer buffer : (List<ByteBuffer>) field.get(draft)) {
+            held += buffer.limit();
+        }
+        return held + ((WherobotsSession.BoundedDraft) draft).bufferedBytes();
     }
 
     private WherobotsSession connect() throws Exception {

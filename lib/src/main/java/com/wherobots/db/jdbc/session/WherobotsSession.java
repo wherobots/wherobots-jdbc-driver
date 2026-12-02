@@ -10,6 +10,7 @@ import org.java_websocket.exceptions.InvalidDataException;
 import org.java_websocket.exceptions.LimitExceededException;
 import org.java_websocket.framing.CloseFrame;
 import org.java_websocket.framing.Framedata;
+import org.java_websocket.framing.FramedataImpl1;
 import org.java_websocket.handshake.ServerHandshake;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,8 +19,10 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -115,9 +118,13 @@ public class WherobotsSession extends WebSocketClient implements Iterable<Frame>
 
     /**
      * Draft_6455 checks a fragmented message against the size limit only on its first and final fragments, so the
-     * fragments in between are buffered without bound. This checks the running size before each one is buffered.
+     * fragments in between are buffered without bound, and it keeps the buffered fragments after rejecting a message.
+     * This reassembles fragmented messages itself, checking the running size before each fragment is buffered and
+     * dropping the buffered fragments on rejection or reset, and hands only whole messages to Draft_6455.
      */
     static final class BoundedDraft extends Draft_6455 {
+        private final List<ByteBuffer> fragments = new ArrayList<>();
+        private Opcode fragmentedOpcode;
         private long fragmentedBytes;
 
         BoundedDraft(int maxMessageSizeBytes) {
@@ -126,22 +133,84 @@ public class WherobotsSession extends WebSocketClient implements Iterable<Frame>
 
         @Override
         public void processFrame(WebSocketImpl webSocket, Framedata frame) throws InvalidDataException {
+            Framedata message = reassemble(frame);
+            if (message != null) {
+                super.processFrame(webSocket, message);
+            }
+        }
+
+        /**
+         * Returns the frame to process, the whole message once its final fragment arrives, or null while a fragmented
+         * message is still incomplete. Guarded because the connection may reset the draft from another thread.
+         */
+        private Framedata reassemble(Framedata frame) throws InvalidDataException {
             Opcode opcode = frame.getOpcode();
-            boolean continuation = opcode == Opcode.CONTINUOUS;
-            if (continuation || (!frame.isFin() && (opcode == Opcode.TEXT || opcode == Opcode.BINARY))) {
-                long total = (continuation ? fragmentedBytes : 0) + frame.getPayloadData().remaining();
+            boolean data = opcode == Opcode.TEXT || opcode == Opcode.BINARY;
+            boolean starts = data && !frame.isFin();
+            synchronized (fragments) {
+                if (opcode != Opcode.CONTINUOUS && !starts) {
+                    if (data && fragmentedOpcode != null) {
+                        throw protocolError("Continuous frame sequence not completed.");
+                    }
+                    return frame;
+                }
+                if (starts && fragmentedOpcode != null) {
+                    throw protocolError("Previous continuous frame sequence not completed.");
+                }
+                if (!starts && fragmentedOpcode == null) {
+                    throw protocolError("Continuous frame sequence was not started.");
+                }
+
+                ByteBuffer payload = frame.getPayloadData();
+                long total = fragmentedBytes + payload.remaining();
                 if (total > getMaxFrameSize()) {
-                    fragmentedBytes = 0;
+                    discardFragments();
                     throw new LimitExceededException(getMaxFrameSize());
                 }
-                fragmentedBytes = frame.isFin() ? 0 : total;
+                if (starts) {
+                    fragmentedOpcode = opcode;
+                }
+                fragments.add(payload);
+                fragmentedBytes = total;
+                if (!frame.isFin()) {
+                    return null;
+                }
+
+                ByteBuffer payloads = ByteBuffer.allocate((int) total);
+                for (ByteBuffer fragment : fragments) {
+                    payloads.put(fragment);
+                }
+                payloads.flip();
+                FramedataImpl1 whole = FramedataImpl1.get(fragmentedOpcode);
+                whole.setFin(true);
+                whole.setPayload(payloads);
+                discardFragments();
+                return whole;
             }
-            super.processFrame(webSocket, frame);
         }
 
         @Override
         public void reset() {
             super.reset();
+            synchronized (fragments) {
+                discardFragments();
+            }
+        }
+
+        long bufferedBytes() {
+            synchronized (fragments) {
+                return fragmentedBytes;
+            }
+        }
+
+        private InvalidDataException protocolError(String message) {
+            discardFragments();
+            return new InvalidDataException(CloseFrame.PROTOCOL_ERROR, message);
+        }
+
+        private void discardFragments() {
+            fragments.clear();
+            fragmentedOpcode = null;
             fragmentedBytes = 0;
         }
 
