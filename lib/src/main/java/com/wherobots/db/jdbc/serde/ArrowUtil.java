@@ -2,11 +2,19 @@ package com.wherobots.db.jdbc.serde;
 
 import com.wherobots.db.DataCompression;
 import org.apache.arrow.compression.CommonsCompressionFactory;
+import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.OutOfMemoryException;
+import org.apache.arrow.memory.ReferenceManager;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.compression.CompressionCodec;
+import org.apache.arrow.vector.compression.CompressionUtil.CodecType;
+import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ReadChannel;
+import org.apache.arrow.vector.ipc.message.ArrowDictionaryBatch;
+import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.MessageChannelReader;
 import org.apache.arrow.vector.ipc.message.MessageResult;
 import org.slf4j.Logger;
@@ -15,9 +23,12 @@ import org.slf4j.LoggerFactory;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.Channels;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class ArrowUtil {
@@ -106,10 +117,17 @@ public class ArrowUtil {
 
     private static final class BoundedArrowStreamReader extends ArrowStreamReader {
         private final BufferAllocator allocator;
+        private final TrackingCompressionFactory codecs;
 
         BoundedArrowStreamReader(MessageChannelReader reader, BufferAllocator allocator) {
-            super(reader, allocator, new CommonsCompressionFactory());
+            this(reader, allocator, new TrackingCompressionFactory());
+        }
+
+        private BoundedArrowStreamReader(MessageChannelReader reader, BufferAllocator allocator,
+                                         TrackingCompressionFactory codecs) {
+            super(reader, allocator, codecs);
             this.allocator = allocator;
+            this.codecs = codecs;
         }
 
         /**
@@ -123,6 +141,60 @@ public class ArrowUtil {
         }
 
         @Override
+        protected void loadRecordBatch(ArrowRecordBatch batch) {
+            loadReleasingOnFailure(() -> super.loadRecordBatch(batch), () -> loadedRoot().clear());
+        }
+
+        @Override
+        protected void loadDictionary(ArrowDictionaryBatch batch) {
+            loadReleasingOnFailure(() -> super.loadDictionary(batch), () -> {
+                // A failed delta is loaded into a temporary vector that Arrow already closed.
+                Dictionary dictionary = dictionaries.get(batch.getDictionaryId());
+                if (dictionary != null && !batch.isDelta()) {
+                    dictionary.getVector().clear();
+                }
+            });
+        }
+
+        /**
+         * When a load fails partway through a compressed field, Arrow drops the buffers it already decompressed for
+         * that field without releasing them, which leaks them and keeps the allocator from closing. After a failed
+         * load, the partially loaded vectors are cleared and every buffer decompressed during the load that is still
+         * referenced is released.
+         */
+        private void loadReleasingOnFailure(Runnable load, Runnable clearPartialLoad) {
+            List<ArrowBuf> decompressed = codecs.startTracking();
+            try {
+                load.run();
+            } catch (RuntimeException | Error e) {
+                try {
+                    clearPartialLoad.run();
+                    for (ArrowBuf buf : decompressed) {
+                        ReferenceManager refs = buf.getReferenceManager();
+                        int count = refs.getRefCount();
+                        if (count > 0) {
+                            refs.release(count);
+                        }
+                    }
+                } catch (RuntimeException suppressed) {
+                    e.addSuppressed(suppressed);
+                }
+                throw e;
+            } finally {
+                codecs.stopTracking();
+            }
+        }
+
+        private VectorSchemaRoot loadedRoot() {
+            try {
+                return getVectorSchemaRoot();
+            } catch (IOException e) {
+                // Unreachable once a batch is loading: the root is created before the first batch is read.
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        @Override
         public void close(boolean closeReadSource) throws IOException {
             try {
                 super.close(closeReadSource);
@@ -133,6 +205,57 @@ public class ArrowUtil {
                     // Buffers can remain outstanding after a malformed stream; that must not fail the caller's close.
                     logger.warn("Closed Arrow result allocator with outstanding buffers: {}", e.getMessage());
                 }
+            }
+        }
+    }
+
+    /** Records the buffers decompressed while a batch loads, so a failed load can release them. */
+    private static final class TrackingCompressionFactory implements CompressionCodec.Factory {
+        private List<ArrowBuf> decompressed;
+
+        List<ArrowBuf> startTracking() {
+            decompressed = new ArrayList<>();
+            return decompressed;
+        }
+
+        void stopTracking() {
+            decompressed = null;
+        }
+
+        @Override
+        public CompressionCodec createCodec(CodecType codecType) {
+            return new TrackingCodec(CommonsCompressionFactory.INSTANCE.createCodec(codecType));
+        }
+
+        @Override
+        public CompressionCodec createCodec(CodecType codecType, int compressionLevel) {
+            return new TrackingCodec(CommonsCompressionFactory.INSTANCE.createCodec(codecType, compressionLevel));
+        }
+
+        private final class TrackingCodec implements CompressionCodec {
+            private final CompressionCodec delegate;
+
+            TrackingCodec(CompressionCodec delegate) {
+                this.delegate = delegate;
+            }
+
+            @Override
+            public ArrowBuf compress(BufferAllocator allocator, ArrowBuf uncompressedBuffer) {
+                return delegate.compress(allocator, uncompressedBuffer);
+            }
+
+            @Override
+            public ArrowBuf decompress(BufferAllocator allocator, ArrowBuf compressedBuffer) {
+                ArrowBuf buffer = delegate.decompress(allocator, compressedBuffer);
+                if (decompressed != null) {
+                    decompressed.add(buffer);
+                }
+                return buffer;
+            }
+
+            @Override
+            public CodecType getCodecType() {
+                return delegate.getCodecType();
             }
         }
     }

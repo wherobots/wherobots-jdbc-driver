@@ -2,15 +2,24 @@ package com.wherobots.db.jdbc.serde;
 
 import com.wherobots.db.DataCompression;
 import com.wherobots.db.jdbc.WherobotsResultSet;
+import org.apache.arrow.compression.CommonsCompressionFactory;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.compression.CompressionUtil.CodecType;
+import org.apache.arrow.vector.dictionary.Dictionary;
+import org.apache.arrow.vector.dictionary.DictionaryEncoder;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageChannelReader;
+import org.apache.arrow.vector.ipc.message.IpcOption;
 import org.apache.arrow.vector.ipc.message.MessageResult;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.commons.compress.compressors.zstandard.ZstdCompressorOutputStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -21,10 +30,12 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.Channels;
+import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -109,6 +120,38 @@ class ArrowUtilTest {
     }
 
     @Test
+    void readsIpcCompressedResultWithinLimit() throws Exception {
+        try (ResultSet rs = new WherobotsResultSet(null,
+                ArrowUtil.readFrom(ipcCompressed(CodecType.ZSTD), DataCompression.none, LIMIT))) {
+            int rows = 0;
+            while (rs.next()) {
+                assertEquals(rows, rs.getInt(1));
+                rows++;
+            }
+            assertEquals(ROWS, rows);
+        }
+    }
+
+    @Test
+    void releasesPartiallyDecompressedBatchWhenLimitIsReached() throws Exception {
+        byte[] stream = ipcCompressed(CodecType.ZSTD);
+        BufferAllocator root = ArrowUtil.rootAllocator();
+        int failures = 0;
+        for (long limit = 1L << 10; limit <= 64L << 10; limit += 256) {
+            try (ResultSet rs = new WherobotsResultSet(null, ArrowUtil.readFrom(stream, DataCompression.none, limit))) {
+                while (rs.next()) {
+                    // Drain every batch.
+                }
+            } catch (SQLException e) {
+                failures++;
+            }
+            assertEquals(0, root.getAllocatedMemory(), "limit " + limit);
+            assertTrue(root.getChildAllocators().isEmpty(), "limit " + limit + ": " + root.toVerboseString());
+        }
+        assertTrue(failures > 0);
+    }
+
+    @Test
     void rejectsTinyFrameDeclaringHugeMetadata() throws Exception {
         byte[] frame = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
                 .putInt(0xFFFFFFFF)
@@ -154,6 +197,52 @@ class ArrowUtilTest {
                 for (int i = 0; i < batches; i++) {
                     writer.writeBatch();
                 }
+                writer.end();
+            }
+            return out.toByteArray();
+        }
+    }
+
+    /**
+     * A stream whose record and dictionary batches use Arrow IPC body compression. It mixes a compressible column,
+     * an incompressible one (stored raw inside the compressed batch) and a dictionary-encoded one.
+     */
+    private static byte[] ipcCompressed(CodecType codec) throws IOException {
+        try (BufferAllocator allocator = new RootAllocator();
+             IntVector sequence = new IntVector("sequence", allocator);
+             IntVector noise = new IntVector("noise", allocator);
+             VarCharVector labels = new VarCharVector("labels", allocator);
+             VarCharVector raw = new VarCharVector("label", allocator)) {
+            Random random = new Random(42);
+            sequence.allocateNew(ROWS);
+            noise.allocateNew(ROWS);
+            raw.allocateNew(ROWS);
+            for (int i = 0; i < ROWS; i++) {
+                sequence.set(i, i);
+                noise.set(i, random.nextInt());
+                raw.setSafe(i, ("label-" + (i % 200)).getBytes(StandardCharsets.UTF_8));
+            }
+            sequence.setValueCount(ROWS);
+            noise.setValueCount(ROWS);
+            raw.setValueCount(ROWS);
+
+            labels.allocateNew(200);
+            for (int i = 0; i < 200; i++) {
+                labels.setSafe(i, ("label-" + i).getBytes(StandardCharsets.UTF_8));
+            }
+            labels.setValueCount(200);
+            Dictionary dictionary = new Dictionary(labels, new DictionaryEncoding(1L, false, null));
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (FieldVector encoded = (FieldVector) DictionaryEncoder.encode(raw, dictionary);
+                 VectorSchemaRoot root = new VectorSchemaRoot(
+                         List.of(sequence.getField(), noise.getField(), encoded.getField()),
+                         List.of(sequence, noise, encoded), ROWS);
+                 ArrowStreamWriter writer = new ArrowStreamWriter(root,
+                         new DictionaryProvider.MapDictionaryProvider(dictionary), Channels.newChannel(out),
+                         IpcOption.DEFAULT, CommonsCompressionFactory.INSTANCE, codec)) {
+                writer.start();
+                writer.writeBatch();
                 writer.end();
             }
             return out.toByteArray();
