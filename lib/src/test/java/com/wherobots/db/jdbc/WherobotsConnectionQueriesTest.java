@@ -1,14 +1,22 @@
 package com.wherobots.db.jdbc;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.wherobots.db.DataCompression;
+import com.wherobots.db.DataFormat;
 import com.wherobots.db.jdbc.internal.ExecutionResult;
 import com.wherobots.db.jdbc.internal.Frame;
 import com.wherobots.db.jdbc.internal.Query;
 import com.wherobots.db.jdbc.models.Event;
 import com.wherobots.db.jdbc.models.QueryState;
+import com.wherobots.db.jdbc.serde.ArrowUtil;
 import com.wherobots.db.jdbc.serde.JsonUtil;
 import com.wherobots.db.jdbc.session.WherobotsSession;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.java_websocket.exceptions.WebsocketNotConnectedException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -16,6 +24,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -24,9 +33,11 @@ import java.sql.SQLTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -296,6 +307,46 @@ class WherobotsConnectionQueriesTest {
     }
 
     @Test
+    void resultArrivingAfterTimeoutIsReleased() throws Exception {
+        Set<BufferAllocator> allocators = resultAllocators();
+        WherobotsStatement statement = new WherobotsStatement(connection);
+        statement.setQueryTimeout(0);
+        assertThrows(SQLTimeoutException.class, () -> statement.execute("SELECT 1"));
+        String id = queries.keySet().iterator().next();
+
+        deliver(executionResult(id, arrowStream()));
+        connection.close();
+
+        assertEquals(allocators, resultAllocators());
+    }
+
+    @Test
+    void resultArrivingAfterInterruptIsReleased() throws Exception {
+        Set<BufferAllocator> allocators = resultAllocators();
+        CompletableFuture<String> sent = new CompletableFuture<>();
+        onRequest(request -> sent.complete((String) request.get("execution_id")));
+        WherobotsStatement statement = new WherobotsStatement(connection);
+        CompletableFuture<SQLException> failure = new CompletableFuture<>();
+        Thread execution = new Thread(() -> {
+            try {
+                statement.execute("SELECT 1");
+                failure.complete(null);
+            } catch (SQLException e) {
+                failure.complete(e);
+            }
+        });
+        execution.start();
+        String id = sent.get(5, TimeUnit.SECONDS);
+
+        execution.interrupt();
+        assertInstanceOf(SQLTimeoutException.class, failure.get(5, TimeUnit.SECONDS));
+        deliver(executionResult(id, arrowStream()));
+        connection.close();
+
+        assertEquals(allocators, resultAllocators());
+    }
+
+    @Test
     void executingClosedStatementFails() throws Exception {
         WherobotsStatement statement = new WherobotsStatement(connection);
         statement.close();
@@ -371,5 +422,37 @@ class WherobotsConnectionQueriesTest {
         event.executionId = id;
         event.state = QueryState.succeeded;
         return event;
+    }
+
+    private static Event executionResult(String id, byte[] arrow) {
+        Event.ExecutionResultEvent event = (Event.ExecutionResultEvent) executionResult(id);
+        event.results = new Event.Results();
+        event.results.resultBytes = arrow;
+        event.results.compression = DataCompression.none;
+        event.results.format = DataFormat.arrow;
+        return event;
+    }
+
+    private static byte[] arrowStream() throws IOException {
+        try (BufferAllocator allocator = new RootAllocator();
+             IntVector values = new IntVector("value", allocator)) {
+            values.allocateNew(1);
+            values.set(0, 42);
+            values.setValueCount(1);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (VectorSchemaRoot root = new VectorSchemaRoot(List.of(values.getField()), List.of(values), 1);
+                 ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+                writer.start();
+                writer.writeBatch();
+                writer.end();
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private static Set<BufferAllocator> resultAllocators() throws ReflectiveOperationException {
+        Method root = ArrowUtil.class.getDeclaredMethod("rootAllocator");
+        root.setAccessible(true);
+        return new HashSet<>(((BufferAllocator) root.invoke(null)).getChildAllocators());
     }
 }

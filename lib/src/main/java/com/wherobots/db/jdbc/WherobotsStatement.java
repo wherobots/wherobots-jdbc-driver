@@ -38,6 +38,8 @@ public class WherobotsStatement implements Statement {
 
     private boolean closeOnCompletion = false;
     private volatile boolean closed = false;
+    // Set once execute() stops waiting for a result (timeout or interrupt); no result is accepted after that.
+    private volatile boolean handoffEnded = false;
 
     // Store configuration and result
     private Store store;
@@ -50,15 +52,28 @@ public class WherobotsStatement implements Statement {
 
     /**
      * Hands the final result to {@link #execute}. Never blocks the connection's event loop: a result that cannot be
-     * read, because the statement is closed or already holds one, is discarded.
+     * read, because the statement is closed, execute() stopped waiting, or a result is already queued, is discarded.
      */
     void onExecutionResult(ExecutionResult result) {
-        if (this.closed || !this.queue.offer(result)) {
+        if (!acceptsResult() || !this.queue.offer(result)) {
             discard(result);
-        } else if (this.closed && this.queue.remove(result)) {
-            // close() ran between the check and the offer, so nothing will read this result.
+        } else if (!acceptsResult() && this.queue.remove(result)) {
+            // close() or endHandoff() ran between the check and the offer, so nothing will read this result.
             discard(result);
         }
+    }
+
+    private boolean acceptsResult() {
+        return !this.closed && !this.handoffEnded;
+    }
+
+    /**
+     * Stops accepting a result once execute() gives up waiting, and releases one that arrived in the meantime.
+     * Paired with the re-check in {@link #onExecutionResult}: whichever side runs second sees the other's write.
+     */
+    private void endHandoff() {
+        this.handoffEnded = true;
+        discardUnread();
     }
 
     void onConnectionClosed(SQLException error) {
@@ -252,6 +267,7 @@ public class WherobotsStatement implements Statement {
         try {
             ExecutionResult result = this.queue.poll(this.timeoutSeconds, TimeUnit.SECONDS);
             if (result == null) {
+                endHandoff();
                 throw new SQLTimeoutException(
                         String.format("No results received after %d second(s)", this.timeoutSeconds));
             }
@@ -277,7 +293,7 @@ public class WherobotsStatement implements Statement {
             }
             return true;
         } catch (InterruptedException e) {
-            // Pass through
+            endHandoff();
         } catch (IOException e) {
             throw new SQLException(e);
         }
