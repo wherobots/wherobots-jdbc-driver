@@ -209,7 +209,13 @@ public class ArrowUtil {
         }
     }
 
-    /** Records the buffers decompressed while a batch loads, so a failed load can release them. */
+    /**
+     * Records the buffers decompressed while a batch loads, so a failed load can release them.
+     * <p>
+     * Rejects LZ4 body compression: Arrow's LZ4 codec expands data on the heap before charging the allocator, so the
+     * memory limit could not bound it. The SQL Session server does not compress record batches.
+     * </p>
+     */
     private static final class TrackingCompressionFactory implements CompressionCodec.Factory {
         private List<ArrowBuf> decompressed;
 
@@ -224,12 +230,20 @@ public class ArrowUtil {
 
         @Override
         public CompressionCodec createCodec(CodecType codecType) {
+            rejectUnbounded(codecType);
             return new TrackingCodec(CommonsCompressionFactory.INSTANCE.createCodec(codecType));
         }
 
         @Override
         public CompressionCodec createCodec(CodecType codecType, int compressionLevel) {
+            rejectUnbounded(codecType);
             return new TrackingCodec(CommonsCompressionFactory.INSTANCE.createCodec(codecType, compressionLevel));
+        }
+
+        private static void rejectUnbounded(CodecType codecType) {
+            if (codecType == CodecType.LZ4_FRAME) {
+                throw new UnsupportedOperationException("LZ4-compressed Arrow record batches are not supported");
+            }
         }
 
         private final class TrackingCodec implements CompressionCodec {

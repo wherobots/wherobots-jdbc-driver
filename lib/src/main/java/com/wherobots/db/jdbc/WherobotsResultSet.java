@@ -88,6 +88,8 @@ public class WherobotsResultSet implements ResultSet {
                 logger.error("Failed to load next batch", e);
             } catch (OutOfMemoryException e) {
                 throw new SQLException(e.getMessage(), e);
+            } catch (UnsupportedOperationException e) {
+                throw new SQLFeatureNotSupportedException(e.getMessage(), e);
             }
         }
 

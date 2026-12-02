@@ -33,6 +33,7 @@ import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
@@ -149,6 +150,15 @@ class ArrowUtilTest {
             assertTrue(root.getChildAllocators().isEmpty(), "limit " + limit + ": " + root.toVerboseString());
         }
         assertTrue(failures > 0);
+    }
+
+    @Test
+    void rejectsLz4IpcCompression() throws Exception {
+        try (ResultSet rs = new WherobotsResultSet(null,
+                ArrowUtil.readFrom(ipcCompressed(CodecType.LZ4_FRAME), DataCompression.none, LIMIT))) {
+            SQLException e = assertThrows(SQLFeatureNotSupportedException.class, rs::next);
+            assertTrue(e.getMessage().contains("LZ4"), e.getMessage());
+        }
     }
 
     @Test
