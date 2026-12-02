@@ -57,6 +57,19 @@ class ArrowUtilTest {
     }
 
     @Test
+    void readsBatchesThatOnlyFitOneAtATime() throws Exception {
+        try (ResultSet rs = new WherobotsResultSet(null,
+                ArrowUtil.readFrom(stream(2), DataCompression.none, 8L << 10))) {
+            int rows = 0;
+            while (rs.next()) {
+                assertEquals(rows % ROWS, rs.getInt(1));
+                rows++;
+            }
+            assertEquals(2 * ROWS, rows);
+        }
+    }
+
+    @Test
     void rejectsBatchLargerThanLimit() throws Exception {
         try (ResultSet rs = new WherobotsResultSet(null, ArrowUtil.readFrom(stream(), DataCompression.none, 1024))) {
             assertThrows(SQLException.class, rs::next);
@@ -122,6 +135,10 @@ class ArrowUtilTest {
     }
 
     private static byte[] stream() throws IOException {
+        return stream(1);
+    }
+
+    private static byte[] stream(int batches) throws IOException {
         try (BufferAllocator allocator = new RootAllocator();
              IntVector values = new IntVector("value", allocator)) {
             values.allocateNew(ROWS);
@@ -134,7 +151,9 @@ class ArrowUtilTest {
             try (VectorSchemaRoot root = new VectorSchemaRoot(List.of(values.getField()), List.of(values), ROWS);
                  ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
                 writer.start();
-                writer.writeBatch();
+                for (int i = 0; i < batches; i++) {
+                    writer.writeBatch();
+                }
                 writer.end();
             }
             return out.toByteArray();

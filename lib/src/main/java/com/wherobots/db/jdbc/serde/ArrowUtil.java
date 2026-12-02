@@ -112,6 +112,16 @@ public class ArrowUtil {
             this.allocator = allocator;
         }
 
+        /**
+         * Arrow only resets the row count here, leaving the previous batch's buffers allocated while the next body
+         * is read. Releasing them first means the limit applies to one batch at a time rather than two.
+         */
+        @Override
+        protected void prepareLoadNextBatch() throws IOException {
+            super.prepareLoadNextBatch();
+            getVectorSchemaRoot().clear();
+        }
+
         @Override
         public void close(boolean closeReadSource) throws IOException {
             try {
