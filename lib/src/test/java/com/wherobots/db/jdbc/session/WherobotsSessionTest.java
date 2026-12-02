@@ -58,11 +58,24 @@ class WherobotsSessionTest {
     }
 
     @Test
-    void rejectsFragmentedMessageAboveLimit() throws Exception {
+    void rejectsFragmentedMessageAboveLimitOnFinalFragment() throws Exception {
         server.onRequest = conn -> {
             int fragment = LIMIT / 4;
-            for (int i = 0; i < 8; i++) {
-                conn.sendFragmentedFrame(Opcode.BINARY, ByteBuffer.allocate(fragment), i == 7);
+            for (int i = 0; i < 5; i++) {
+                conn.sendFragmentedFrame(Opcode.BINARY, ByteBuffer.allocate(fragment), i == 4);
+            }
+        };
+        session = connect();
+
+        assertClosedTooBig();
+    }
+
+    @Test
+    void rejectsFragmentedMessageAboveLimitBeforeFinalFragment() throws Exception {
+        server.onRequest = conn -> {
+            int fragment = LIMIT / 4;
+            for (int i = 0; i < 5; i++) {
+                conn.sendFragmentedFrame(Opcode.BINARY, ByteBuffer.allocate(fragment), false);
             }
         };
         session = connect();
@@ -84,6 +97,22 @@ class WherobotsSessionTest {
         Frame frame = nextFrame();
         assertTrue(session.isOpen());
         assertArrayEquals(payload, frame.bytes().array());
+    }
+
+    @Test
+    void acceptsConsecutiveFragmentedMessagesWithinLimit() throws Exception {
+        server.onRequest = conn -> {
+            int fragment = LIMIT / 2;
+            for (int message = 0; message < 2; message++) {
+                conn.sendFragmentedFrame(Opcode.BINARY, ByteBuffer.allocate(fragment), false);
+                conn.sendFragmentedFrame(Opcode.BINARY, ByteBuffer.allocate(fragment), true);
+            }
+        };
+        session = connect();
+
+        assertEquals(LIMIT, nextFrame().bytes().remaining());
+        assertEquals(LIMIT, nextFrame().bytes().remaining());
+        assertTrue(session.isOpen());
     }
 
     private WherobotsSession connect() throws Exception {

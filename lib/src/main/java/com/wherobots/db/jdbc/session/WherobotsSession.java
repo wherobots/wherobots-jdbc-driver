@@ -1,9 +1,15 @@
 package com.wherobots.db.jdbc.session;
 
 import com.wherobots.db.jdbc.internal.Frame;
+import org.java_websocket.WebSocketImpl;
 import org.java_websocket.client.WebSocketClient;
+import org.java_websocket.drafts.Draft;
 import org.java_websocket.drafts.Draft_6455;
+import org.java_websocket.enums.Opcode;
+import org.java_websocket.exceptions.InvalidDataException;
+import org.java_websocket.exceptions.LimitExceededException;
 import org.java_websocket.framing.CloseFrame;
+import org.java_websocket.framing.Framedata;
 import org.java_websocket.handshake.ServerHandshake;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,7 +54,7 @@ public class WherobotsSession extends WebSocketClient implements Iterable<Frame>
      */
     public WherobotsSession(URI uri, Map<String, String> headers, int maxMessageSizeBytes)
             throws IOException, InterruptedException {
-        super(uri, new Draft_6455(Collections.emptyList(), maxMessageSizeBytes), headers);
+        super(uri, new BoundedDraft(maxMessageSizeBytes), headers);
         this.queue = new ArrayBlockingQueue<>(1);
         if (!this.connectBlocking()) {
             throw new IOException("Failed to connect to SQL Session!");
@@ -105,5 +111,43 @@ public class WherobotsSession extends WebSocketClient implements Iterable<Frame>
     @Override
     public Iterator<Frame> iterator() {
         return this.queue.iterator();
+    }
+
+    /**
+     * Draft_6455 checks a fragmented message against the size limit only on its first and final fragments, so the
+     * fragments in between are buffered without bound. This checks the running size before each one is buffered.
+     */
+    static final class BoundedDraft extends Draft_6455 {
+        private long fragmentedBytes;
+
+        BoundedDraft(int maxMessageSizeBytes) {
+            super(Collections.emptyList(), maxMessageSizeBytes);
+        }
+
+        @Override
+        public void processFrame(WebSocketImpl webSocket, Framedata frame) throws InvalidDataException {
+            Opcode opcode = frame.getOpcode();
+            boolean continuation = opcode == Opcode.CONTINUOUS;
+            if (continuation || (!frame.isFin() && (opcode == Opcode.TEXT || opcode == Opcode.BINARY))) {
+                long total = (continuation ? fragmentedBytes : 0) + frame.getPayloadData().remaining();
+                if (total > getMaxFrameSize()) {
+                    fragmentedBytes = 0;
+                    throw new LimitExceededException(getMaxFrameSize());
+                }
+                fragmentedBytes = frame.isFin() ? 0 : total;
+            }
+            super.processFrame(webSocket, frame);
+        }
+
+        @Override
+        public void reset() {
+            super.reset();
+            fragmentedBytes = 0;
+        }
+
+        @Override
+        public Draft copyInstance() {
+            return new BoundedDraft(getMaxFrameSize());
+        }
     }
 }
