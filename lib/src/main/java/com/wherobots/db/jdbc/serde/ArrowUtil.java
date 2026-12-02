@@ -142,12 +142,12 @@ public class ArrowUtil {
 
         @Override
         protected void loadRecordBatch(ArrowRecordBatch batch) {
-            loadReleasingOnFailure(() -> super.loadRecordBatch(batch), () -> loadedRoot().clear());
+            loadReleasingOnFailure(batch.getBuffers(), () -> super.loadRecordBatch(batch), () -> loadedRoot().clear());
         }
 
         @Override
         protected void loadDictionary(ArrowDictionaryBatch batch) {
-            loadReleasingOnFailure(() -> super.loadDictionary(batch), () -> {
+            loadReleasingOnFailure(batch.getDictionary().getBuffers(), () -> super.loadDictionary(batch), () -> {
                 // A failed delta is loaded into a temporary vector that Arrow already closed.
                 Dictionary dictionary = dictionaries.get(batch.getDictionaryId());
                 if (dictionary != null && !batch.isDelta()) {
@@ -157,19 +157,23 @@ public class ArrowUtil {
         }
 
         /**
-         * When a load fails partway through a compressed field, Arrow drops the buffers it already decompressed for
-         * that field without releasing them, which leaks them and keeps the allocator from closing. After a failed
-         * load, the partially loaded vectors are cleared and every buffer decompressed during the load that is still
-         * referenced is released.
+         * When a load fails partway through a compressed field, Arrow drops the references it already took for that
+         * field (decompressed buffers, and the message body for buffers it did not need to decompress) without
+         * releasing them, which leaks them and keeps the allocator from closing. Arrow closes the batch itself before
+         * the failure reaches this method, so after the partially loaded vectors are cleared, any reference still
+         * held on the batch's buffers or on a buffer decompressed during the load is one of those leaks and is
+         * released.
          */
-        private void loadReleasingOnFailure(Runnable load, Runnable clearPartialLoad) {
+        private void loadReleasingOnFailure(List<ArrowBuf> batchBuffers, Runnable load, Runnable clearPartialLoad) {
+            List<ArrowBuf> owned = new ArrayList<>(batchBuffers);
             List<ArrowBuf> decompressed = codecs.startTracking();
             try {
                 load.run();
             } catch (RuntimeException | Error e) {
                 try {
                     clearPartialLoad.run();
-                    for (ArrowBuf buf : decompressed) {
+                    owned.addAll(decompressed);
+                    for (ArrowBuf buf : owned) {
                         ReferenceManager refs = buf.getReferenceManager();
                         int count = refs.getRefCount();
                         if (count > 0) {
