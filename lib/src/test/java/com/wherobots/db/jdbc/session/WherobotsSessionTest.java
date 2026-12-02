@@ -138,6 +138,18 @@ class WherobotsSessionTest {
     }
 
     @Test
+    void rejectsFragmentedTextMessageWithInvalidUtf8() throws Exception {
+        server.onRequest = conn -> {
+            conn.sendFragmentedFrame(Opcode.TEXT, ByteBuffer.wrap("{}".getBytes(StandardCharsets.UTF_8)), false);
+            conn.sendFragmentedFrame(Opcode.TEXT, ByteBuffer.wrap(new byte[] {(byte) 0xff}), true);
+        };
+        session = connect();
+
+        assertThrows(InvalidDataException.class, nextFrame()::get);
+        assertEquals(CloseFrame.NO_UTF8, server.closeCode.get(5, TimeUnit.SECONDS));
+    }
+
+    @Test
     void acceptsMessageAtLimit() throws Exception {
         byte[] payload = new byte[LIMIT];
         payload[LIMIT - 1] = 42;
