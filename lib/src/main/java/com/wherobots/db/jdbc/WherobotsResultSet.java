@@ -88,6 +88,12 @@ public class WherobotsResultSet implements ResultSet {
                 logger.error("Failed to load next batch", e);
             } catch (OutOfMemoryException e) {
                 throw new SQLException(e.getMessage(), e);
+            } catch (IllegalArgumentException e) {
+                // Arrow wraps allocation failures raised while loading a vector's buffers.
+                if (e.getCause() instanceof OutOfMemoryException oom) {
+                    throw new SQLException(oom.getMessage(), e);
+                }
+                throw e;
             } catch (UnsupportedOperationException e) {
                 throw new SQLFeatureNotSupportedException(e.getMessage(), e);
             }

@@ -3,12 +3,14 @@ package com.wherobots.db.jdbc.serde;
 import com.wherobots.db.DataCompression;
 import com.wherobots.db.jdbc.WherobotsResultSet;
 import org.apache.arrow.compression.CommonsCompressionFactory;
+import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.compression.CompressionCodec;
 import org.apache.arrow.vector.compression.CompressionUtil.CodecType;
 import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.dictionary.DictionaryEncoder;
@@ -135,7 +137,15 @@ class ArrowUtilTest {
 
     @Test
     void releasesPartiallyDecompressedBatchWhenLimitIsReached() throws Exception {
-        byte[] stream = ipcCompressed(CodecType.ZSTD);
+        assertReleasedAtEveryLimit(ipcCompressed(CodecType.ZSTD));
+    }
+
+    @Test
+    void releasesPartiallyLoadedBatchWithEmptyValidityBuffers() throws Exception {
+        assertReleasedAtEveryLimit(ipcCompressedWithoutValidity());
+    }
+
+    private static void assertReleasedAtEveryLimit(byte[] stream) throws Exception {
         BufferAllocator root = ArrowUtil.rootAllocator();
         int failures = 0;
         for (long limit = 1L << 10; limit <= 64L << 10; limit += 256) {
@@ -251,6 +261,72 @@ class ArrowUtilTest {
                  ArrowStreamWriter writer = new ArrowStreamWriter(root,
                          new DictionaryProvider.MapDictionaryProvider(dictionary), Channels.newChannel(out),
                          IpcOption.DEFAULT, CommonsCompressionFactory.INSTANCE, codec)) {
+                writer.start();
+                writer.writeBatch();
+                writer.end();
+            }
+            return out.toByteArray();
+        }
+    }
+
+    /**
+     * A Zstd-compressed stream of two non-nullable int columns whose validity buffers are written empty, as Arrow
+     * writers may do for columns without nulls.
+     */
+    private static byte[] ipcCompressedWithoutValidity() throws IOException {
+        CompressionCodec zstd = CommonsCompressionFactory.INSTANCE.createCodec(CodecType.ZSTD);
+        CompressionCodec.Factory omitValidity = new CompressionCodec.Factory() {
+            @Override
+            public CompressionCodec createCodec(CodecType codecType) {
+                return new CompressionCodec() {
+                    // Int vectors expose their validity buffer first, then their data buffer.
+                    private int buffers;
+
+                    @Override
+                    public ArrowBuf compress(BufferAllocator allocator, ArrowBuf buffer) {
+                        if (buffers++ % 2 == 0) {
+                            buffer.close();
+                            return allocator.getEmpty();
+                        }
+                        return zstd.compress(allocator, buffer);
+                    }
+
+                    @Override
+                    public ArrowBuf decompress(BufferAllocator allocator, ArrowBuf buffer) {
+                        return zstd.decompress(allocator, buffer);
+                    }
+
+                    @Override
+                    public CodecType getCodecType() {
+                        return CodecType.ZSTD;
+                    }
+                };
+            }
+
+            @Override
+            public CompressionCodec createCodec(CodecType codecType, int compressionLevel) {
+                return createCodec(codecType);
+            }
+        };
+
+        try (BufferAllocator allocator = new RootAllocator();
+             IntVector sequence = new IntVector("sequence", allocator);
+             IntVector noise = new IntVector("noise", allocator)) {
+            Random random = new Random(42);
+            sequence.allocateNew(ROWS);
+            noise.allocateNew(ROWS);
+            for (int i = 0; i < ROWS; i++) {
+                sequence.set(i, i);
+                noise.set(i, random.nextInt());
+            }
+            sequence.setValueCount(ROWS);
+            noise.setValueCount(ROWS);
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (VectorSchemaRoot root = new VectorSchemaRoot(
+                         List.of(sequence.getField(), noise.getField()), List.of(sequence, noise), ROWS);
+                 ArrowStreamWriter writer = new ArrowStreamWriter(root, null, Channels.newChannel(out),
+                         IpcOption.DEFAULT, omitValidity, CodecType.ZSTD)) {
                 writer.start();
                 writer.writeBatch();
                 writer.end();
