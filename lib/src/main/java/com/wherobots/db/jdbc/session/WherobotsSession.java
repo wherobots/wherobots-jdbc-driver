@@ -136,10 +136,17 @@ public class WherobotsSession extends WebSocketClient implements Closeable {
      * Draft_6455 checks a fragmented message against the size limit only on its first and final fragments, so the
      * fragments in between are buffered without bound, and it keeps the buffered fragments after rejecting a message.
      * This reassembles fragmented messages itself, checking the running size before each fragment is buffered and
-     * dropping the buffered fragments on rejection or reset, and hands only whole messages to Draft_6455.
+     * dropping the buffered data on rejection or reset, and hands only whole messages to Draft_6455.
+     * <p>
+     * Fragment payloads are copied into chunks of at most {@link #CHUNK_BYTES} instead of keeping each fragment's own
+     * buffer, since many tiny fragments would otherwise cost far more heap than their payload.
+     * </p>
      */
     static final class BoundedDraft extends Draft_6455 {
-        private final List<ByteBuffer> fragments = new ArrayList<>();
+        static final int CHUNK_BYTES = 64 * 1024;
+
+        private final Object lock = new Object();
+        private List<ByteBuffer> chunks = new ArrayList<>();
         private Opcode fragmentedOpcode;
         private long fragmentedBytes;
 
@@ -163,7 +170,7 @@ public class WherobotsSession extends WebSocketClient implements Closeable {
             Opcode opcode = frame.getOpcode();
             boolean data = opcode == Opcode.TEXT || opcode == Opcode.BINARY;
             boolean starts = data && !frame.isFin();
-            synchronized (fragments) {
+            synchronized (lock) {
                 if (opcode != Opcode.CONTINUOUS && !starts) {
                     if (data && fragmentedOpcode != null) {
                         throw protocolError("Continuous frame sequence not completed.");
@@ -186,15 +193,15 @@ public class WherobotsSession extends WebSocketClient implements Closeable {
                 if (starts) {
                     fragmentedOpcode = opcode;
                 }
-                fragments.add(payload);
+                append(payload);
                 fragmentedBytes = total;
                 if (!frame.isFin()) {
                     return null;
                 }
 
                 ByteBuffer payloads = ByteBuffer.allocate((int) total);
-                for (ByteBuffer fragment : fragments) {
-                    payloads.put(fragment);
+                for (ByteBuffer chunk : chunks) {
+                    payloads.put(chunk.flip());
                 }
                 payloads.flip();
                 FramedataImpl1 whole = FramedataImpl1.get(fragmentedOpcode);
@@ -205,17 +212,44 @@ public class WherobotsSession extends WebSocketClient implements Closeable {
             }
         }
 
+        /**
+         * Copies a fragment's payload into the chunks, filling the last one before allocating another. The caller has
+         * already checked that the message stays within the size limit.
+         */
+        private void append(ByteBuffer payload) {
+            long written = fragmentedBytes;
+            while (payload.hasRemaining()) {
+                ByteBuffer last = chunks.isEmpty() ? null : chunks.get(chunks.size() - 1);
+                if (last == null || !last.hasRemaining()) {
+                    // Every chunk is full here, so capping the new one at the bytes left under the limit keeps the
+                    // chunks' total capacity within it.
+                    last = ByteBuffer.allocate((int) Math.min(CHUNK_BYTES, getMaxFrameSize() - written));
+                    chunks.add(last);
+                }
+                int count = Math.min(last.remaining(), payload.remaining());
+                last.put(payload.slice(payload.position(), count));
+                payload.position(payload.position() + count);
+                written += count;
+            }
+        }
+
         @Override
         public void reset() {
             super.reset();
-            synchronized (fragments) {
+            synchronized (lock) {
                 discardFragments();
             }
         }
 
         long bufferedBytes() {
-            synchronized (fragments) {
+            synchronized (lock) {
                 return fragmentedBytes;
+            }
+        }
+
+        int bufferedChunks() {
+            synchronized (lock) {
+                return chunks.size();
             }
         }
 
@@ -225,7 +259,8 @@ public class WherobotsSession extends WebSocketClient implements Closeable {
         }
 
         private void discardFragments() {
-            fragments.clear();
+            // A new list, so the old one's backing array is released too.
+            chunks = new ArrayList<>();
             fragmentedOpcode = null;
             fragmentedBytes = 0;
         }

@@ -114,6 +114,7 @@ class WherobotsSessionTest {
                 () -> draft.processFrame(null, fragment(Opcode.CONTINUOUS, fragment, false)));
 
         assertEquals(0, bufferedBytes(draft));
+        assertEquals(0, draft.bufferedChunks());
     }
 
     @Test
@@ -124,9 +125,44 @@ class WherobotsSessionTest {
         draft.reset();
 
         assertEquals(0, bufferedBytes(draft));
+        assertEquals(0, draft.bufferedChunks());
         InvalidDataException error = assertThrows(InvalidDataException.class,
                 () -> draft.processFrame(null, fragment(Opcode.CONTINUOUS, 1, true)));
         assertEquals(CloseFrame.PROTOCOL_ERROR, error.getCloseCode());
+    }
+
+    @Test
+    void coalescesTinyFragmentsIntoBoundedChunks() throws Exception {
+        int limit = 2 * WherobotsSession.BoundedDraft.CHUNK_BYTES + 1;
+        WherobotsSession.BoundedDraft draft = new WherobotsSession.BoundedDraft(limit);
+        draft.processFrame(null, fragment(Opcode.BINARY, 1, false));
+        for (int i = 1; i < limit; i++) {
+            draft.processFrame(null, fragment(Opcode.CONTINUOUS, 1, false));
+        }
+
+        assertEquals(limit, bufferedBytes(draft));
+        assertEquals(3, draft.bufferedChunks());
+
+        draft.reset();
+
+        assertEquals(0, draft.bufferedChunks());
+    }
+
+    @Test
+    void reassemblesMessageFromTinyFragments() throws Exception {
+        byte[] payload = new byte[LIMIT];
+        for (int i = 0; i < LIMIT; i++) {
+            payload[i] = (byte) i;
+        }
+        server.onRequest = conn -> {
+            for (int i = 0; i < LIMIT; i++) {
+                conn.sendFragmentedFrame(Opcode.BINARY, ByteBuffer.wrap(payload, i, 1), i == LIMIT - 1);
+            }
+        };
+        session = connect();
+
+        assertArrayEquals(payload, nextFrame().bytes().array());
+        assertEquals(0, ((WherobotsSession.BoundedDraft) session.getConnection().getDraft()).bufferedChunks());
     }
 
     @Test
