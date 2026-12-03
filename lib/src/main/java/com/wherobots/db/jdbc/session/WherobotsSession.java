@@ -21,8 +21,10 @@ import java.net.URI;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicReference;
@@ -31,12 +33,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * A WebSocket connection to a running Wherobots SQL Session instance.
  * <p>
  * This class wraps a WebSocket connection to a Wherobots SQL Session server and hands out inbound messages as
- * {@link Frame}s through {@link #poll()}.
+ * {@link Frame}s through {@link #poll()}, or presents itself as an iterable of them.
  * </p>
  *
  * @author mpetazzoni
  */
-public class WherobotsSession extends WebSocketClient implements Closeable {
+public class WherobotsSession extends WebSocketClient implements Iterable<Frame>, Closeable {
 
     public static final Logger logger = LoggerFactory.getLogger(WherobotsSession.class);
 
@@ -130,6 +132,48 @@ public class WherobotsSession extends WebSocketClient implements Closeable {
         Frame reason = this.terminal.get();
         Frame message = this.queue.poll();
         return message != null ? message : reason;
+    }
+
+    /**
+     * Iterates over the inbound messages waiting right now, without blocking: {@code hasNext()} returns false once
+     * none is queued. {@code next()} takes the message, so {@code remove()} has nothing left to do. Once the
+     * connection has failed or closed, the frame carrying the reason comes last and ends the iteration.
+     */
+    @Override
+    public Iterator<Frame> iterator() {
+        return new Iterator<>() {
+            private Frame next;
+            private boolean ended;
+            private boolean removable;
+
+            @Override
+            public boolean hasNext() {
+                if (this.next == null && !this.ended) {
+                    this.next = poll();
+                    this.ended = this.next != null && this.next == terminal.get();
+                }
+                return this.next != null;
+            }
+
+            @Override
+            public Frame next() {
+                if (!this.hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                Frame frame = this.next;
+                this.next = null;
+                this.removable = true;
+                return frame;
+            }
+
+            @Override
+            public void remove() {
+                if (!this.removable) {
+                    throw new IllegalStateException();
+                }
+                this.removable = false;
+            }
+        };
     }
 
     /**

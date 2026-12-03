@@ -28,6 +28,8 @@ import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -38,6 +40,8 @@ import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -222,6 +226,36 @@ class WherobotsSessionTest {
         assertEquals(LIMIT, nextFrame().bytes().remaining());
         assertEquals(LIMIT, nextFrame().bytes().remaining());
         assertTrue(session.isOpen());
+    }
+
+    @Test
+    void iteratesQueuedFramesInOrderThenCloseReason() throws Exception {
+        server.onRequest = conn -> {
+            conn.send("1");
+            conn.send("2");
+            conn.send("3");
+            conn.close(CloseFrame.NORMAL, "done");
+        };
+        session = connect();
+
+        List<Frame> frames = new ArrayList<>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (frames.isEmpty() || frames.get(frames.size() - 1).error() == null) {
+            assertTrue(System.nanoTime() < deadline, "Close reason not received");
+            for (Frame frame : session) {
+                frames.add(frame);
+            }
+            Thread.sleep(10);
+        }
+
+        assertEquals(List.of("1", "2", "3"), frames.subList(0, 3).stream().map(Frame::s).toList());
+        assertEquals(4, frames.size());
+        IOException error = assertThrows(IOException.class, frames.get(3)::get);
+        assertTrue(error.getMessage().contains(String.valueOf(CloseFrame.NORMAL)), error.getMessage());
+
+        Iterator<Frame> afterClose = session.iterator();
+        assertSame(frames.get(3), afterClose.next());
+        assertFalse(afterClose.hasNext());
     }
 
     @Test
