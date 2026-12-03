@@ -136,8 +136,10 @@ public class WherobotsSession extends WebSocketClient implements Iterable<Frame>
 
     /**
      * Iterates over the inbound messages waiting right now, without blocking: {@code hasNext()} returns false once
-     * none is queued. {@code next()} takes the message, so {@code remove()} has nothing left to do. Once the
-     * connection has failed or closed, the frame carrying the reason comes last and ends the iteration.
+     * none is queued. {@code hasNext()} already takes the message from the session, so an iterator should be drained
+     * rather than abandoned, and not used alongside {@link #poll()}; {@code remove()} has nothing left to do. Once the
+     * connection has failed or closed, the frame carrying the reason comes last and ends the iteration; a new
+     * iterator, like {@link #poll()}, returns that frame again.
      */
     @Override
     public Iterator<Frame> iterator() {
