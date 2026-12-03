@@ -21,22 +21,22 @@ import java.net.URI;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A WebSocket connection to a running Wherobots SQL Session instance.
  * <p>
- * This class wraps a WebSocket connection to a Wherobots SQL Session server and presents itself as an iterable of
- * {@link Frame} messages.
+ * This class wraps a WebSocket connection to a Wherobots SQL Session server and hands out inbound messages as
+ * {@link Frame}s through {@link #poll()}.
  * </p>
  *
  * @author mpetazzoni
  */
-public class WherobotsSession extends WebSocketClient implements Iterable<Frame>, Closeable {
+public class WherobotsSession extends WebSocketClient implements Closeable {
 
     public static final Logger logger = LoggerFactory.getLogger(WherobotsSession.class);
 
@@ -46,6 +46,7 @@ public class WherobotsSession extends WebSocketClient implements Iterable<Frame>
     public static final int DEFAULT_MAX_MESSAGE_SIZE_BYTES = 100 * 1024 * 1024;
 
     private final BlockingQueue<Frame> queue;
+    private final AtomicReference<Frame> terminal = new AtomicReference<>();
 
     public WherobotsSession(URI uri, Map<String, String> headers) throws IOException, InterruptedException {
         this(uri, headers, DEFAULT_MAX_MESSAGE_SIZE_BYTES);
@@ -97,12 +98,21 @@ public class WherobotsSession extends WebSocketClient implements Iterable<Frame>
         if (code == CloseFrame.TOOBIG) {
             message += "; raise the maxMessageSizeBytes connection property to accept larger results";
         }
-        this.forward(new Frame(null, null, new IOException(message)));
+        this.terminate(new Frame(null, null, new IOException(message)));
     }
 
     @Override
     public void onError(Exception e) {
-        this.forward(new Frame(null, null, e));
+        this.terminate(new Frame(null, null, e));
+    }
+
+    /**
+     * Records why the connection ended without blocking: the client can call onClose and onError while holding the
+     * connection's lock, which close() also needs, so waiting here for the consumer to make room could deadlock it.
+     * The first reason recorded wins.
+     */
+    private void terminate(Frame reason) {
+        this.terminal.compareAndSet(null, reason);
     }
 
     @Override
@@ -111,9 +121,15 @@ public class WherobotsSession extends WebSocketClient implements Iterable<Frame>
         super.send(text);
     }
 
-    @Override
-    public Iterator<Frame> iterator() {
-        return this.queue.iterator();
+    /**
+     * Takes the next inbound message, or returns null if none is waiting. Once the connection has failed or closed
+     * and every message received before that has been taken, returns the frame carrying the reason instead.
+     */
+    public Frame poll() {
+        // Read the reason first: any message received before it was recorded is then already queued.
+        Frame reason = this.terminal.get();
+        Frame message = this.queue.poll();
+        return message != null ? message : reason;
     }
 
     /**

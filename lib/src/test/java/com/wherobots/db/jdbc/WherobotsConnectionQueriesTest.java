@@ -31,8 +31,6 @@ import java.lang.reflect.Method;
 import java.sql.SQLException;
 import java.sql.SQLTimeoutException;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -75,7 +73,6 @@ class WherobotsConnectionQueriesTest {
     @SuppressWarnings("unchecked")
     void setUp() throws Exception {
         lenient().when(session.isClosed()).thenReturn(true);
-        lenient().when(session.iterator()).thenReturn(Collections.emptyIterator());
 
         connection = new WherobotsJdbcConnection(session, new Properties());
         awaitEventLoop(connection);
@@ -213,7 +210,7 @@ class WherobotsConnectionQueriesTest {
             return null;
         }).when(closing).send(anyString());
         Frame closeFrame = new Frame(null, null, new IOException("WebSocket connection closed (1009: too big)"));
-        when(closing.iterator()).thenReturn(new ArrayList<>(List.of(closeFrame)).iterator());
+        when(closing.poll()).thenReturn(closeFrame);
         WherobotsJdbcConnection closingConnection = new WherobotsJdbcConnection(closing, new Properties());
 
         SQLException error = executeUntilFailure(closingConnection);
@@ -232,7 +229,6 @@ class WherobotsConnectionQueriesTest {
             sent.countDown();
             return null;
         }).when(closing).send(anyString());
-        when(closing.iterator()).thenReturn(Collections.emptyIterator());
         WherobotsJdbcConnection closingConnection = new WherobotsJdbcConnection(closing, new Properties());
 
         SQLException error = executeUntilFailure(closingConnection);

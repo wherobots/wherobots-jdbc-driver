@@ -80,9 +80,9 @@ public class WherobotsJdbcConnection implements Connection {
                 return;
             }
         }
-        // The session reports closed only after its close frame is queued (the client sets its closed state after
-        // onClose returns), so drain that frame to fail pending queries with the close reason. Anything still
-        // pending after that can never complete.
+        // The session reports closed only after recording why (the client sets its closed state after onClose
+        // returns), so drain to that frame to fail pending queries with the close reason. Anything still pending
+        // after that can never complete.
         if (this.handleQueued()) {
             this.close(null);
         }
@@ -92,12 +92,17 @@ public class WherobotsJdbcConnection implements Connection {
      * Handles every queued frame. Returns false, after closing the connection, if one of them fails.
      */
     private boolean handleQueued() {
-        Iterator<Frame> iterator = this.session.iterator();
-        while (iterator.hasNext()) {
-            Frame frame = iterator.next();
+        Frame frame;
+        while ((frame = this.session.poll()) != null) {
             try {
                 this.handle(frame.get());
             } catch (Exception e) {
+                if (frame.error() == null && !this.session.isOpen()) {
+                    // The connection is already going down, e.g. a results request could not be sent. The frame
+                    // carrying the close reason follows and fails every pending query with it.
+                    logger.debug("Ignoring event failure while the connection closes: {}", e.getMessage());
+                    continue;
+                }
                 if (frame.error() != null) {
                     // A connection-level error or close; the message carries the reason.
                     logger.warn(e.getMessage());
@@ -107,7 +112,6 @@ public class WherobotsJdbcConnection implements Connection {
                 this.close(e);
                 return false;
             }
-            iterator.remove();
         }
         return true;
     }

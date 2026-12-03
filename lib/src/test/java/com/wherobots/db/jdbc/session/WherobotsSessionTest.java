@@ -1,6 +1,9 @@
 package com.wherobots.db.jdbc.session;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.wherobots.db.jdbc.WherobotsJdbcConnection;
 import com.wherobots.db.jdbc.internal.Frame;
+import com.wherobots.db.jdbc.serde.JsonUtil;
 import org.java_websocket.WebSocket;
 import org.java_websocket.drafts.Draft;
 import org.java_websocket.drafts.Draft_6455;
@@ -22,9 +25,12 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.Iterator;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +39,7 @@ import java.util.function.Consumer;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -181,6 +188,43 @@ class WherobotsSessionTest {
         assertTrue(session.isOpen());
     }
 
+    @Test
+    void sizeLimitCloseWhileRequestingResultsFailsPendingQueryWithCloseReason() throws Exception {
+        server.onRequest = conn -> {
+            Map<String, Object> request = JsonUtil.deserialize(server.lastRequest, new TypeReference<>() {});
+            if ("execute_sql".equals(request.get("kind"))) {
+                conn.send(JsonUtil.serialize(Map.of(
+                        "kind", "state_updated",
+                        "execution_id", request.get("execution_id"),
+                        "state", "succeeded")));
+                conn.send(new byte[LIMIT + 1]);
+            }
+        };
+        session = new WherobotsSession(URI.create("ws://127.0.0.1:" + server.getPort()), Map.of(), LIMIT) {
+            @Override
+            public void send(String text) {
+                if (text.contains("retrieve_results")) {
+                    awaitNotOpen(this);
+                }
+                super.send(text);
+            }
+        };
+        Statement statement = new WherobotsJdbcConnection(session, new Properties()).createStatement();
+        statement.setQueryTimeout(60);
+
+        SQLException error = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> assertThrows(SQLException.class, () -> statement.execute("SELECT 1")));
+
+        assertTrue(error.getMessage().contains(String.valueOf(CloseFrame.TOOBIG)), error.getMessage());
+    }
+
+    private static void awaitNotOpen(WherobotsSession session) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (session.isOpen() && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+    }
+
     private static Framedata fragment(Opcode opcode, int size, boolean fin) {
         FramedataImpl1 frame = FramedataImpl1.get(opcode);
         frame.setFin(fin);
@@ -219,10 +263,8 @@ class WherobotsSessionTest {
     private Frame nextFrame() throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (System.nanoTime() < deadline) {
-            Iterator<Frame> iterator = session.iterator();
-            if (iterator.hasNext()) {
-                Frame frame = iterator.next();
-                iterator.remove();
+            Frame frame = session.poll();
+            if (frame != null) {
                 return frame;
             }
             Thread.sleep(10);
@@ -234,6 +276,7 @@ class WherobotsSessionTest {
         final CountDownLatch started = new CountDownLatch(1);
         final CompletableFuture<Integer> closeCode = new CompletableFuture<>();
         volatile Consumer<WebSocket> onRequest = conn -> {};
+        volatile String lastRequest;
 
         MockServer() {
             super(new InetSocketAddress("127.0.0.1", 0));
@@ -251,6 +294,7 @@ class WherobotsSessionTest {
 
         @Override
         public void onMessage(WebSocket conn, String message) {
+            lastRequest = message;
             onRequest.accept(conn);
         }
 
