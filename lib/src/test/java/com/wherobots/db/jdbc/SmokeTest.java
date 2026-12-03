@@ -23,13 +23,13 @@ public class SmokeTest {
 
         String sql = """
             SELECT
-              latitude,
-              longitude
+              ST_Y(geometry) AS latitude,
+              ST_X(geometry) AS longitude
             FROM
-              wherobots_open_data.foursquare.places
+              wherobots_open_data.overture_maps_foundation.places_place
             WHERE
-              country = 'US'
-              AND LOWER(name) = 'starbucks'
+              addresses[0].country = 'US'
+              AND LOWER(names.primary) = 'starbucks'
             LIMIT 10
         """;
 
