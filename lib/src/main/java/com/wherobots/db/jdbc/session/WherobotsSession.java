@@ -70,6 +70,10 @@ public class WherobotsSession extends WebSocketClient implements Iterable<Frame>
     @Override
     public void onOpen(ServerHandshake serverHandshake) {
         logger.info("WebSocket connection opened.");
+        // A reconnect reuses this session: drop what the previous connection left behind, so callers see only this
+        // connection's messages and, once it ends, its own close reason.
+        this.queue.clear();
+        this.terminal.set(null);
     }
 
     private void forward(Frame message) {

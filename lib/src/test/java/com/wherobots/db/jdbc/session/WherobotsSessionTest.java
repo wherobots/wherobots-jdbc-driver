@@ -41,6 +41,7 @@ import java.util.function.Consumer;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -259,6 +260,37 @@ class WherobotsSessionTest {
     }
 
     @Test
+    void reconnectedSessionReportsItsOwnCloseReason() throws Exception {
+        server.onRequest = conn -> conn.close(CloseFrame.NORMAL, "first");
+        session = connect();
+        assertCloseReason(nextFrame(), "first");
+
+        assertTrue(session.reconnectBlocking());
+
+        assertTrue(session.isOpen());
+        assertNull(session.poll());
+        assertFalse(session.iterator().hasNext());
+
+        server.onRequest = conn -> conn.close(CloseFrame.NORMAL, "second");
+        session.send("{}");
+        assertCloseReason(nextFrame(), "second");
+    }
+
+    @Test
+    void reconnectDropsMessagesLeftByPreviousConnection() throws Exception {
+        server.onRequest = conn -> {
+            conn.send("stale");
+            conn.close(CloseFrame.NORMAL, "first");
+        };
+        session = connect();
+        assertEquals(CloseFrame.NORMAL, server.closeCode.get(5, TimeUnit.SECONDS));
+
+        assertTrue(session.reconnectBlocking());
+
+        assertNull(session.poll());
+    }
+
+    @Test
     void sizeLimitCloseWhileRequestingResultsFailsPendingQueryWithCloseReason() throws Exception {
         server.onRequest = conn -> {
             Map<String, Object> request = JsonUtil.deserialize(server.lastRequest, new TypeReference<>() {});
@@ -328,6 +360,11 @@ class WherobotsSessionTest {
         IOException error = assertThrows(IOException.class, frame::get);
         assertTrue(error.getMessage().contains(String.valueOf(CloseFrame.TOOBIG)), error.getMessage());
         assertEquals(CloseFrame.TOOBIG, server.closeCode.get(5, TimeUnit.SECONDS));
+    }
+
+    private static void assertCloseReason(Frame frame, String reason) {
+        IOException error = assertThrows(IOException.class, frame::get);
+        assertTrue(error.getMessage().contains(reason), error.getMessage());
     }
 
     private Frame nextFrame() throws InterruptedException {
