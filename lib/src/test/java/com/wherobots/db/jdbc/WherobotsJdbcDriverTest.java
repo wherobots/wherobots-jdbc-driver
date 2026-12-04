@@ -4,11 +4,13 @@ package com.wherobots.db.jdbc;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.sql.SQLException;
 import java.util.Map;
 import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WherobotsJdbcDriverTest {
@@ -90,5 +92,31 @@ class WherobotsJdbcDriverTest {
         String value = headers.get(ClientHeader.HEADER_NAME);
         assertFalse(value.contains("\r"), value);
         assertFalse(value.contains("\n"), value);
+    }
+
+    @Test
+    void parseByteLimitFallsBackToDefault() throws SQLException {
+        Properties info = new Properties();
+        assertEquals(7L, WherobotsJdbcDriver.parseByteLimit(info, "limit", 7L, 100L));
+
+        info.put("limit", " ");
+        assertEquals(7L, WherobotsJdbcDriver.parseByteLimit(info, "limit", 7L, 100L));
+    }
+
+    @Test
+    void parseByteLimitReadsTheProperty() throws SQLException {
+        Properties info = new Properties();
+        info.put("limit", " 100 ");
+        assertEquals(100L, WherobotsJdbcDriver.parseByteLimit(info, "limit", 7L, 100L));
+    }
+
+    @Test
+    void parseByteLimitRejectsInvalidValues() {
+        for (String value : new String[]{"abc", "0", "-1", "101"}) {
+            Properties info = new Properties();
+            info.put("limit", value);
+            assertThrows(SQLException.class,
+                    () -> WherobotsJdbcDriver.parseByteLimit(info, "limit", 7L, 100L), value);
+        }
     }
 }

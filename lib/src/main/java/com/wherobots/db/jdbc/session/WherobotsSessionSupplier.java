@@ -79,6 +79,19 @@ public abstract class WherobotsSessionSupplier {
                                           boolean forceNew, Integer shutdownAfterInactiveSeconds,
                                           Map<String, String> headers)
         throws SQLException {
+        return create(host, runtime, region, version, sessionType, forceNew, shutdownAfterInactiveSeconds,
+                headers, WherobotsSession.DEFAULT_MAX_MESSAGE_SIZE_BYTES);
+    }
+
+    /**
+     * Same as {@link #create(String, String, String, String, SessionType, boolean, Integer, Map)}, with an explicit
+     * bound on inbound WebSocket message size.
+     */
+    public static WherobotsSession create(String host, String runtime, String region,
+                                          String version, SessionType sessionType,
+                                          boolean forceNew, Integer shutdownAfterInactiveSeconds,
+                                          Map<String, String> headers, int maxMessageSizeBytes)
+        throws SQLException {
         // Append this driver's hop to the shared X-Wherobots-Client chain once,
         // here, so every request built below — the session creation POST, the
         // session polling GETs, and the WebSocket upgrade — carries it.
@@ -104,7 +117,7 @@ public abstract class WherobotsSessionSupplier {
         try {
             URI sessionIdUri = new SqlSessionSupplier(client, requestHeaders, host, runtime, region, version, sessionType, forceNew, shutdownAfterInactiveSeconds).get();
             URI wsUri = Retry.decorateCheckedSupplier(retry, new SessionWsUriSupplier(client, requestHeaders, sessionIdUri)).get();
-            return connect(wsUri, requestHeaders);
+            return connect(wsUri, requestHeaders, maxMessageSizeBytes);
         } catch (SQLException e) {
             throw e;
         } catch (Throwable t) {
@@ -122,18 +135,26 @@ public abstract class WherobotsSessionSupplier {
      */
     public static WherobotsSession create(URI wsUri, Map<String, String> headers)
             throws SQLException {
-        return connect(wsUri, ClientHeader.withHop(headers));
+        return create(wsUri, headers, WherobotsSession.DEFAULT_MAX_MESSAGE_SIZE_BYTES);
+    }
+
+    /**
+     * Same as {@link #create(URI, Map)}, with an explicit bound on inbound WebSocket message size.
+     */
+    public static WherobotsSession create(URI wsUri, Map<String, String> headers, int maxMessageSizeBytes)
+            throws SQLException {
+        return connect(wsUri, ClientHeader.withHop(headers), maxMessageSizeBytes);
     }
 
     /**
      * Opens the session WebSocket with headers that already carry this driver's
      * attribution hop.
      */
-    private static WherobotsSession connect(URI wsUri, Map<String, String> headers)
+    private static WherobotsSession connect(URI wsUri, Map<String, String> headers, int maxMessageSizeBytes)
             throws SQLException {
         logger.info("Connecting to SQL Session at {} ...", wsUri);
         try {
-            return new WherobotsSession(wsUri, headers);
+            return new WherobotsSession(wsUri, headers, maxMessageSizeBytes);
         } catch (Exception e) {
             throw new SQLException("Failed to connect to SQL session!", e);
         }

@@ -51,33 +51,69 @@ public class WherobotsJdbcConnection implements Connection {
     private final WherobotsSession session;
     private final ConcurrentMap<String, Query> queries;
     private final Properties info;
+    private final long maxResultMemoryBytes;
+    private final Thread eventLoop;
 
     public WherobotsJdbcConnection(WherobotsSession session, Properties info) {
+        this(session, info, ArrowUtil.defaultResultMemoryBytes());
+    }
+
+    /**
+     * @param maxResultMemoryBytes memory limit for decoding each result set; see
+     *                             {@link WherobotsJdbcDriver#MAX_RESULT_MEMORY_PROP}.
+     */
+    public WherobotsJdbcConnection(WherobotsSession session, Properties info, long maxResultMemoryBytes) {
         this.session = session;
         this.queries = new ConcurrentHashMap<>();
         this.info = info;
+        this.maxResultMemoryBytes = maxResultMemoryBytes;
 
-        Thread thread = new Thread(this::loop);
-        thread.setDaemon(true);
-        thread.setName("wherobots-connection");
-        thread.start();
+        this.eventLoop = new Thread(this::loop);
+        this.eventLoop.setDaemon(true);
+        this.eventLoop.setName("wherobots-connection");
+        this.eventLoop.start();
     }
 
     private void loop() {
         while (!this.isClosed()) {
-            Iterator<Frame> iterator = this.session.iterator();
-            while (iterator.hasNext()) {
-                Frame frame = iterator.next();
-                try {
-                    this.handle(frame.get());
-                } catch (Exception e) {
-                    logger.error(e.getMessage(), e);
-                    this.close();
-                    return;
-                }
-                iterator.remove();
+            if (!this.handleQueued()) {
+                return;
             }
         }
+        // The session reports closed only after recording why (the client sets its closed state after onClose
+        // returns), so drain to that frame to fail pending queries with the close reason. Anything still pending
+        // after that can never complete.
+        if (this.handleQueued()) {
+            this.close(null);
+        }
+    }
+
+    /**
+     * Handles every queued frame. Returns false, after closing the connection, if one of them fails.
+     */
+    private boolean handleQueued() {
+        Frame frame;
+        while ((frame = this.session.poll()) != null) {
+            try {
+                this.handle(frame.get());
+            } catch (Exception e) {
+                if (frame.error() == null && !this.session.isOpen()) {
+                    // The connection is already going down, e.g. a results request could not be sent. The frame
+                    // carrying the close reason follows and fails every pending query with it.
+                    logger.debug("Ignoring event failure while the connection closes: {}", e.getMessage());
+                    continue;
+                }
+                if (frame.error() != null) {
+                    // A connection-level error or close; the message carries the reason.
+                    logger.warn(e.getMessage());
+                } else {
+                    logger.error(e.getMessage(), e);
+                }
+                this.close(e);
+                return false;
+            }
+        }
+        return true;
     }
 
     private void handle(Event event) throws Exception {
@@ -105,17 +141,17 @@ public class WherobotsJdbcConnection implements Connection {
                         // Results are stored in cloud storage, push directly to queue with store result
                         StoreResult storeResult = new StoreResult(sue.resultUri, sue.size);
                         logger.info("Query {} stored result at: {} (size: {})", event.executionId, sue.resultUri, sue.size);
-                        query.statement().onExecutionResult(new ExecutionResult(null, null, storeResult));
+                        this.complete(event.executionId, query, new ExecutionResult(null, null, storeResult));
                     } else if (query.statement().getStore() != null) {
                         // Store was configured but produced no results (empty result set)
                         logger.info("Query {} completed with store configured but no results to store.", event.executionId);
-                        query.statement().onExecutionResult(new ExecutionResult(null, null, null));
+                        this.complete(event.executionId, query, new ExecutionResult(null, null, null));
                     } else {
                         // No store configured, retrieve results normally
                         this.retrieveResults(event.executionId);
                     }
                 }
-                case cancelled -> query.statement().onExecutionResult(new ExecutionResult(null, null, null));
+                case cancelled -> this.complete(event.executionId, query, new ExecutionResult(null, null, null));
                 case failed -> {
                     // No-op, error event will follow.
                 }
@@ -130,23 +166,39 @@ public class WherobotsJdbcConnection implements Connection {
                 logger.info(
                         "Received {} bytes of {}-compressed {} results from {}.",
                         results.resultBytes.length, results.compression, results.format, event.executionId);
-                ArrowStreamReader reader = ArrowUtil.readFrom(results.resultBytes, results.compression);
-                query.statement().onExecutionResult(new ExecutionResult(reader, null, null));
+                ArrowStreamReader reader = ArrowUtil.readFrom(
+                        results.resultBytes, results.compression, this.maxResultMemoryBytes);
+                this.complete(event.executionId, query, new ExecutionResult(reader, null, null));
             } else {
                 // Server returned no result data — unblock the statement.
                 // This can happen for store-only executions or empty results.
                 logger.warn("Received execution_result with no result data for query {}.", event.executionId);
-                query.statement().onExecutionResult(new ExecutionResult(null, null, null));
+                this.complete(event.executionId, query, new ExecutionResult(null, null, null));
             }
             return;
         }
 
         if (event instanceof Event.ErrorEvent error) {
-            query.statement().onExecutionResult(new ExecutionResult(null, new SQLException(error.message), null));
+            this.complete(event.executionId, query, new ExecutionResult(null, new SQLException(error.message), null));
             return;
         }
 
         logger.warn("Received unknown event kind: {}", event.kind);
+    }
+
+    /**
+     * Delivers a query's final result. No further events are expected for it, so it is no longer tracked.
+     */
+    private void complete(String executionId, Query query, ExecutionResult result) {
+        this.queries.remove(executionId);
+        query.statement().onExecutionResult(result);
+    }
+
+    /**
+     * Stops tracking a query whose statement is closed; any later events for it are ignored.
+     */
+    void release(String executionId) {
+        this.queries.remove(executionId);
     }
 
     String execute(String sql, WherobotsStatement statement, Store store) {
@@ -164,7 +216,12 @@ public class WherobotsJdbcConnection implements Connection {
         ));
 
         logger.info("Executing SQL query {}: {}", executionId, request);
-        this.session.send(request);
+        try {
+            this.session.send(request);
+        } catch (RuntimeException e) {
+            this.queries.remove(executionId);
+            throw e;
+        }
         return executionId;
     }
 
@@ -237,7 +294,22 @@ public class WherobotsJdbcConnection implements Connection {
 
     @Override
     public void close() {
+        this.close(null);
+    }
+
+    /**
+     * Closes the session and fails every query still awaiting a result, so their statements return immediately
+     * instead of waiting out their timeout.
+     */
+    private void close(Exception cause) {
         this.session.close();
+        Iterator<Query> pending = this.queries.values().iterator();
+        while (pending.hasNext()) {
+            Query query = pending.next();
+            pending.remove();
+            String message = cause == null ? "Connection closed" : "Connection closed: " + cause.getMessage();
+            query.statement().onConnectionClosed(new SQLException(message, cause));
+        }
     }
 
     @Override
